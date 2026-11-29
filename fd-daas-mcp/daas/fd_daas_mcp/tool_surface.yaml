@@ -58,8 +58,15 @@ hosts:
 
 groups:
   # Observability over the alerting subsystem; rule CRUD + dispatch. Internal.
+  # One exception: `alerts_get_series_latest` is a READ-ONLY series reader (no
+  # rule mutation, no dispatch) and is the documented price/benchmark read path
+  # for the rotation and decision-ledger packs. It is promoted explicitly here
+  # (per-tool entry wins over the group default) so the publish gate's
+  # commercial closure admits it; the rest of the group stays internal.
   alerts:
     level: internal
+    tools:
+      get_series_latest: commercial
 
   # Scheduler: task/schedule CRUD + execution. Internal.
   cron:
