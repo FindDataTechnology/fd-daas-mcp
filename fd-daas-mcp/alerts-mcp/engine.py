@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from alert_database import AlertDatabase, AlertError, get_db
+import expressions as E
 from messaging import render_message
 from notifiers import registry
 from notifiers.registry import send as _channel_send
@@ -69,8 +70,6 @@ def evaluate_rule(rule) -> tuple[bool, dict]:
     Returns (matches, ctx) where ctx carries the values for message rendering.
     Does NOT dispatch. Raises AlertError on a bad series.
     """
-    import expressions as E
-
     db = get_db()
     values, rows = _load_series(db, rule)
     if not values:

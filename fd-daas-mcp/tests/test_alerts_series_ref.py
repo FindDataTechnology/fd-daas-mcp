@@ -239,3 +239,32 @@ def test_get_series_latest_leaves_non_price_tables_alone():
     out = alert_tools.get_series_latest("observations", "date", "value", limit=1)
     assert "series_ref" not in out
     assert "series_ref_withheld" not in out
+
+
+def test_series_read_works_after_the_loader_pops_the_module_path():
+    """The consolidated server imports a group with its dir on sys.path, then
+    pops it (`registry.py`). A function-body `import series_ref` therefore dies
+    on the first real call -- production saw exactly that (2026-11-29:
+    'No module named series_ref'). This test performs the pop before calling,
+    so reintroducing a lazy import goes red here instead of in a customer
+    session.
+    """
+    path = str(_ALERTS_MCP)
+    assert path in sys.path
+    sys.path.remove(path)
+    # The loader also evicts the group's modules from sys.modules
+    # (registry.py `_evict_source_modules`), so a lazy `import series_ref`
+    # cannot fall back to a cached module either.
+    evicted = {name: sys.modules.pop(name) for name in ("series_ref",) if name in sys.modules}
+    try:
+        _seed_price_table()
+        out = alert_tools.get_series_latest(
+            "scraw_600519_daily", "date", "Close", limit=2
+        )
+        assert out["rows"], out
+        assert out["series_ref"]["as_of_max"] == "2026-11-06"
+    finally:
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        sys.modules.update(evicted)
+        _drop_price_table()

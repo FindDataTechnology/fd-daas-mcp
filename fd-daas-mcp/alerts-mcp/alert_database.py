@@ -21,6 +21,7 @@ from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from models import AlertEvent, AlertRule, Base
+from series_ref import is_price_table
 
 logger = logging.getLogger(__name__)
 
@@ -232,8 +233,6 @@ class AlertDatabase:
         `created_at` 并进去——前复权的**锚点**只在那一列里（刷新是追加式、不改记录，
         所以它一直是"种下那一轮"的时刻）。
         """
-        from series_ref import is_price_table
-
         code = is_price_table(source_table)
         if code is None:
             raise AlertError(f"not a price table: {source_table}")
