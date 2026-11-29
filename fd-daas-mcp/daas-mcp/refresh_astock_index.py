@@ -38,6 +38,11 @@ Usage:
     python3 refresh_astock_index.py --db … --json                                 # machine-readable report
 
 Exit codes: 0 = nothing to do or (with --apply) written; 1 = a route failed;
+
+Scheduled since 2026-11-29 by CronJob `daas-astock-index-refresh`
+(fd-infra-deploy/all-services/prod/, 19:30 CST weekdays, pins cheap-5 and the
+running fd-daas-mcp image). First scheduled run advanced 000300/000905 from
+2026-11-06 to 2026-11-27 (+15 rows each).
 2 = cannot judge (no DB / no index table) — never silently "all good".
 """
 from __future__ import annotations
