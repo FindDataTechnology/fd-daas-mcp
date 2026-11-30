@@ -34,8 +34,8 @@ def assemble_markdown(
 
     Args:
         entities: list of ``{code, name, ticker, exchange, entity_type}``.
-        indicators: list of ``{indicator_name, op, params, rule_name,
-            latest_date, latest_value}`` (latest_* may be None).
+        indicators: list of ``{indicator_name, op, params, rule_name, source,
+            latest_date, latest_value, stale_days}`` (latest_*/stale_days may be None).
         dashboard: ``{name, file_url, intro}`` or None.
         pipeline: list of ``{name, cron_expr, enabled, last_status, last_run_at}``.
         component_refs: ``{rules, scraw_tables, indicators}``.
@@ -71,14 +71,19 @@ def assemble_markdown(
     lines.append("## Indicators")
     if indicators:
         lines.append("")
-        lines.append("| Indicator | Op | Latest Date | Latest Value | Rule |")
-        lines.append("|---|---|---|---|---|")
+        # Provenance columns: Source (the datasource the series comes from),
+        # Latest Date (as_of) and Stale (days since as_of). The workflow's
+        # premise is that every number traces to a dated source; these make the
+        # trace explicit instead of leaving it in the bundle only.
+        lines.append("| Indicator | Op | Source | Latest Date | Latest Value | Stale (d) | Rule |")
+        lines.append("|---|---|---|---|---|---|---|")
         for ind in indicators:
             params = ind.get("params") or {}
             op = f"{ind.get('op', '')} {params}" if params else ind.get("op", "")
             lines.append(
                 f"| {_fmt(ind.get('indicator_name'))} | {op.strip()} | "
-                f"{_fmt(ind.get('latest_date'))} | {_fmt(ind.get('latest_value'))} | "
+                f"{_fmt(ind.get('source'))} | {_fmt(ind.get('latest_date'))} | "
+                f"{_fmt(ind.get('latest_value'))} | {_fmt(ind.get('stale_days'))} | "
                 f"{_fmt(ind.get('rule_name'))} |"
             )
     else:

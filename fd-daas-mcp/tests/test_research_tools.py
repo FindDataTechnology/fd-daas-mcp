@@ -453,3 +453,26 @@ def test_generate_report_dashboard_only_still_works(research_dir):
     research_tools.create(name="dash1r", dashboard_slug=slug)
     g = research_tools.generate_report(name="dash1r")
     assert "report_path" in g and Path(g["report_path"]).exists()
+
+
+# ── report provenance ──────────────────────────────────────────────
+
+
+def test_generate_report_includes_provenance(research_dir):
+    ec = _seed_entity_collection("ec_p", codes=("600519",))
+    ic = _seed_indicator_collection("ic_p", rule_name="rl_p", indicator_name="sma5")
+    sess = _sess()
+    rule = sess.query(IndicatorRule).filter_by(name="rl_p").first()
+    sess.add(Observation(source=rule.datasource, function_name=rule.function_name,
+                         indicator=rule.indicator_name, date="2020-01-02", value="9.9"))
+    sess.commit(); sess.close()
+    research_tools.create(name="prov1", entity_collection_name=ec, indicator_collection_name=ic)
+    research_tools.generate_report(name="prov1")
+    sess = _sess()
+    md = sess.query(Research).filter_by(name="prov1").first().report_md
+    sess.close()
+    assert "Stale (d)" in md and "| Source |" in md
+    assert "akshare" in md  # the rule's datasource
+    # 2020-01-02 is long past, so staleness is a large positive number.
+    assert research_tools._stale_days("2020-01-02") > 1000
+    assert research_tools._stale_days("not-a-date") is None

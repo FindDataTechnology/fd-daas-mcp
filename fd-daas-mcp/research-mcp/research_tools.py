@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -127,6 +127,14 @@ def _resolve_bundle(session, r: Research) -> dict:
     return out
 
 
+def _stale_days(value) -> Optional[int]:
+    """Days between an observation's date string and today, or None if unparseable."""
+    try:
+        return (date.today() - date.fromisoformat(str(value))).days
+    except (TypeError, ValueError):
+        return None
+
+
 def _resolve_report_data(session, r: Research) -> dict:
     """Full member rows for research_generate_report."""
     entities = []
@@ -178,8 +186,10 @@ def _resolve_report_data(session, r: Research) -> dict:
                         "op": rule.op,
                         "params": rule.params_json,
                         "rule_name": rule.name,
+                        "source": rule.datasource,
                         "latest_date": latest.date if latest else None,
                         "latest_value": latest.value if latest else None,
+                        "stale_days": _stale_days(latest.date) if latest else None,
                     }
                 )
 
