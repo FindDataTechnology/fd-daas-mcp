@@ -104,6 +104,33 @@ def _level(df, vc, params):
     return df[vc].astype(float)
 
 
+def _drawdown(df, vc, params):
+    """Running-peak gap: value / cummax - 1 (0 at a new high, negative below)."""
+    s = df[vc]
+    return s / s.cummax() - 1.0
+
+
+def _momentum(df, vc, params):
+    """Window-period return: value / value.shift(window) - 1."""
+    window = int(params["window"])
+    return df[vc] / df[vc].shift(window) - 1.0
+
+
+def _hv(df, vc, params):
+    """Annualized historical volatility: rolling std of log returns * sqrt(ppy)."""
+    window = int(params["window"])
+    ppy = float(params.get("periods_per_year", 252))
+    log_ret = np.log(df[vc] / df[vc].shift(1))
+    return log_ret.rolling(window, min_periods=window).std(ddof=1) * np.sqrt(ppy)
+
+
+def _breakout(df, vc, params):
+    """1.0 where the value exceeds the prior `window` max, else 0.0."""
+    window = int(params["window"])
+    prior_max = df[vc].rolling(window, min_periods=window).max().shift(1)
+    return (df[vc] > prior_max).astype(float)
+
+
 _OPS: dict[str, dict] = {
     "pct_change": {"fn": _pct_change, "required_params": [], "description": "Period-over-period percent change."},
     "log_return": {"fn": _log_return, "required_params": [], "description": "Period-over-period log return ln(p_t/p_{t-1})."},
@@ -118,6 +145,10 @@ _OPS: dict[str, dict] = {
     "ratio": {"fn": _ratio, "required_params": ["other_column"], "description": "Ratio of value_column / other_column."},
     "multiply": {"fn": _multiply, "required_params": ["other_column"], "description": "Product of value_column * other_column."},
     "level": {"fn": _level, "required_params": [], "description": "Passthrough: the raw value as float."},
+    "drawdown": {"fn": _drawdown, "required_params": [], "description": "Running-peak gap: value / cummax(value) - 1 (<=0)."},
+    "momentum": {"fn": _momentum, "required_params": ["window"], "description": "Window-period return: value / value.shift(window) - 1."},
+    "hv": {"fn": _hv, "required_params": ["window"], "description": "Annualized historical volatility: rolling std of log returns over `window` * sqrt(periods_per_year, default 252)."},
+    "breakout": {"fn": _breakout, "required_params": ["window"], "description": "1.0 where value exceeds the prior `window` max, else 0.0."},
 }
 
 

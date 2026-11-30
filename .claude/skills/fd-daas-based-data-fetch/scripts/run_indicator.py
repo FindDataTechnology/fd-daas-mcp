@@ -94,6 +94,36 @@ def _level(df, vc, p):
     return df[vc].astype(float)
 
 
+def _multiply(df, vc, p):
+    other = p["other_column"]
+    if other not in df.columns:
+        raise IndicatorError(f"other_column not found in source table: {other}")
+    return df[vc] * df[other]
+
+
+def _drawdown(df, vc, p):
+    s = df[vc]
+    return s / s.cummax() - 1.0
+
+
+def _momentum(df, vc, p):
+    window = int(p["window"])
+    return df[vc] / df[vc].shift(window) - 1.0
+
+
+def _hv(df, vc, p):
+    window = int(p["window"])
+    ppy = float(p.get("periods_per_year", 252))
+    log_ret = np.log(df[vc] / df[vc].shift(1))
+    return log_ret.rolling(window, min_periods=window).std(ddof=1) * np.sqrt(ppy)
+
+
+def _breakout(df, vc, p):
+    window = int(p["window"])
+    prior_max = df[vc].rolling(window, min_periods=window).max().shift(1)
+    return (df[vc] > prior_max).astype(float)
+
+
 _OPS = {
     "pct_change": {"fn": _pct_change, "required_params": []},
     "log_return": {"fn": _log_return, "required_params": []},
@@ -106,7 +136,12 @@ _OPS = {
     "rsi": {"fn": _rsi, "required_params": ["window"]},
     "zscore": {"fn": _zscore, "required_params": ["window"]},
     "ratio": {"fn": _ratio, "required_params": ["other_column"]},
+    "multiply": {"fn": _multiply, "required_params": ["other_column"]},
     "level": {"fn": _level, "required_params": []},
+    "drawdown": {"fn": _drawdown, "required_params": []},
+    "momentum": {"fn": _momentum, "required_params": ["window"]},
+    "hv": {"fn": _hv, "required_params": ["window"]},
+    "breakout": {"fn": _breakout, "required_params": ["window"]},
 }
 
 
