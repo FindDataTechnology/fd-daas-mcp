@@ -5,6 +5,31 @@ All notable changes to the DAAS repository are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-01
+
+Version discipline catch-up: bumps the version fields over the substantial
+work merged after 0.2.0 so image tags are traceable to a version again.
+
+### Added
+- Indicator operators: `drawdown`, `momentum`, `hv`, `breakout`, `multiply`, `window`.
+- Rotation universe seeding (3 SW L1 groups / 16 symbols) + widened to 8 groups; seed file is the single source (58 members / 8 groups).
+- `alerts_get_series_latest` / `alerts_list_series` graded **commercial** (read-only series read probe).
+- `refresh_astock_index` refresh script + freshness gate (in-group drift / group-vs-today).
+- `catalog_export` supply-catalog export; channel-B pricing returns `PriceSeriesRef`.
+- Service-level MCP `instructions` + per-tool behavior attributes (199 tools).
+
+### Changed
+- Research now carried by pack skills; four server-side workflows retired.
+- `fastmcp` bumped to 4.2.4; `akshare` pinned to 1.19.1.
+- `image.yml` uses the shared `fd-ci` workflow; image content gate skips minting a sha tag when the digest is unchanged.
+- Added MIT LICENSE.
+
+### Fixed
+- `alerts` `series_ref` bound at module load, not inside the call.
+- Research report entity table emits only the two columns that actually exist.
+- `catalog-export` serve allowlist no longer swallows a bare `/`.
+- CI trigger branch `master` → `main`.
+
 ## [0.2.0] - 2026-10-06
 
 First versioned release — establishes release discipline for the Facet MCP foundation phase (tool-surface contract work).

@@ -1,6 +1,6 @@
 [project]
 name = "fd-daas-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "Consolidated DAAS MCP server + CLI - hosts alerts/cron/composite/daas/dashboard/gateway/workflow tools behind one stdio server and one Click CLI"
 requires-python = ">=3.12"
 license = { text = "MIT" }
