@@ -432,3 +432,24 @@ def test_refresh_reports_unavailable_when_sibling_missing(monkeypatch):
 def test_refresh_research_not_found():
     err = research_tools.refresh(name="nope")
     assert "error" in err
+
+
+# ── empty-bundle guard ─────────────────────────────────────────────
+
+
+def test_generate_report_refuses_empty_bundle(research_dir):
+    research_tools.create(name="empty1")
+    err = research_tools.generate_report(name="empty1")
+    assert "error" in err and "no components" in err["error"]
+    assert not (research_dir / "empty1.md").exists()
+    sess = _sess()
+    row = sess.query(Research).filter_by(name="empty1").first()
+    assert row.report_md is None
+    sess.close()
+
+
+def test_generate_report_dashboard_only_still_works(research_dir):
+    slug = _seed_dashboard("dash_only")
+    research_tools.create(name="dash1r", dashboard_slug=slug)
+    g = research_tools.generate_report(name="dash1r")
+    assert "report_path" in g and Path(g["report_path"]).exists()

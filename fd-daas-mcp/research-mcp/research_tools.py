@@ -461,6 +461,22 @@ def generate_report(name: str) -> dict:
             return {"error": f"research {name!r} not found"}
 
         data = _resolve_report_data(session, r)
+        if not (
+            data["entities"]
+            or data["indicators"]
+            or data["dashboard"]
+            or data["pipeline"]
+        ):
+            # A shell report over zero members looks like a finished study but
+            # traces to no data. Refuse before writing anything, so a prior good
+            # report (file + column) is never overwritten by an empty regeneration.
+            return {
+                "error": (
+                    f"research {r.name!r} has no components "
+                    "(entities/indicators/dashboard/pipeline); attach at least "
+                    "one before generating a report"
+                )
+            }
         generated_at = datetime.now(timezone.utc).isoformat()
         md = assemble_markdown(
             name=r.name,
