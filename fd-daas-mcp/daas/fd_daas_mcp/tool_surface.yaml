@@ -67,6 +67,7 @@ groups:
     level: internal
     tools:
       get_series_latest: commercial
+      list_series: commercial
 
   # Scheduler: task/schedule CRUD + execution. Internal.
   cron:
