@@ -1016,6 +1016,38 @@ class RegistryService:
             return None
         return [self._normalize_gateway_entity(d) for d in data if isinstance(d, dict)]
 
+    def _proxy_semantic_search_entities(
+        self, query: str, limit: int
+    ) -> Optional[list[dict]]:
+        """Search entities of any type via the gateway's semantic search.
+
+        Returns daas-shaped dicts, or ``None`` if the gateway is unavailable or
+        the call fails (caller degrades to an empty list).
+        """
+        sync_call = self._load_gateway_sync()
+        if sync_call is None:
+            return None
+        try:
+            resp = sync_call(
+                "fd-open-data-mcp",
+                "semantic_search_entities",
+                json.dumps({"query": query, "limit": limit}),
+            )
+        except Exception:
+            return None
+        if not isinstance(resp, dict) or "error" in resp:
+            return None
+        data = resp.get("result")
+        if isinstance(data, dict):
+            items = data.get("results")
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = None
+        if not isinstance(items, list):
+            return None
+        return [self._normalize_gateway_entity(d) for d in items if isinstance(d, dict)]
+
     @staticmethod
     def _normalize_gateway_entity(data: dict) -> dict:
         """Map a gateway entity dict to the daas entity shape so callers see
@@ -1048,27 +1080,31 @@ class RegistryService:
     ) -> list[dict]:
         """Case-insensitive substring match on name / ticker / code / aliases.
 
-        Per D5/3.5 the entity master is fd-open-data-mcp. The gateway has no
-        text-search tool, so when ``entity_type`` is given we fetch a batch
-        via ``list_entities`` and filter client-side; otherwise (or on any
-        gateway issue) we return ``[]`` — the local ``entities`` table was
-        dropped in 3.7.
+        Per D5/3.5 the entity master is fd-open-data-mcp. With ``entity_type``
+        we fetch a batch via ``list_entities`` and substring-filter client-side
+        (deterministic; used when the caller knows the type). Without a type
+        there is no local table (dropped in 3.7) and ``list_entities`` cannot
+        answer a type-less query, so we use the gateway's
+        ``semantic_search_entities`` — the only cross-type entity search it has.
         """
         limit = min(max(limit, 1), 100)
-        ql = query.lower()
         if entity_type:
+            ql = query.lower()
             proxied = self._proxy_list_entities_via_gateway(entity_type, 500, 0)
             if proxied is not None:
                 hits = [
                     e
                     for e in proxied
                     if ql in (e.get("name") or "").lower()
+                    or ql in (e.get("name_zh") or "").lower()
                     or ql in (e.get("code") or "").lower()
                     or ql in (e.get("ticker") or "").lower()
                     or ql in str(e.get("aliases") or "").lower()
                 ]
                 return hits[:limit]
-        return []
+            return []
+        proxied = self._proxy_semantic_search_entities(query, limit)
+        return proxied if proxied is not None else []
 
     def get_entity(
         self,
