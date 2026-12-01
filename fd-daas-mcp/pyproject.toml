@@ -11,6 +11,7 @@ dependencies = [
     "pandas>=1.0",
     "sqlalchemy>=2.0",
     "python-dotenv>=1.0",
+    "httpx>=0.27",
     "apscheduler>=3.11.2",
     "mcp-models",
     # fd-open-data-mcp is the sole data-fetch upstream surfaced through the

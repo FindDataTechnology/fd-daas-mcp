@@ -122,14 +122,24 @@ def _register_tools(profile: str | None) -> None:
 
     Deferred to startup (not import time) so ``--profile``/``DAAS_PROFILE`` can
     decide the tool surface; unknown profiles fail fast here.
+
+    ``FD_DAAS_FACE=consumer`` further keeps only the manifest's explicit
+    commercial set: management actions stay on the CLI, not on the MCP surface.
     """
     try:
         registry.validate_profile(profile)
+        from daas.fd_daas_mcp import face
+
+        allowed = face.consumer_tool_names()
     except ValueError as e:
         raise SystemExit(f"[fd-daas-mcp] {e}")
     _tools = registry.build(profile=profile)
+    skipped_face = 0
     for _group, _name, _func in _tools:
         _full = registry.namespaced(_group, _name)
+        if allowed is not None and _full not in allowed:
+            skipped_face += 1
+            continue
         try:
             # annotations 表按**完整注册名**（含组前缀）索引；未声明的名字抛
             # KeyError 记进 note_failed，不静默注册成全 false（mcp-tool-annotations）。
@@ -141,10 +151,10 @@ def _register_tools(profile: str | None) -> None:
     _report = registry.build_report(profile)
     logger.info(
         "fd-daas-mcp server (profile=%s): registered=%d failed=%d skipped_optional=%d"
-        " skipped_profile=%s",
+        " skipped_face=%d skipped_profile=%s",
         profile or "default", len(_report.get("registered", [])),
         len(_report.get("failed", [])), len(_report.get("skipped_optional", [])),
-        _report.get("skipped_profile", []),
+        skipped_face, _report.get("skipped_profile", []),
     )
 
 
