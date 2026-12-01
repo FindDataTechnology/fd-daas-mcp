@@ -68,6 +68,11 @@ groups:
     tools:
       get_series_latest: commercial
       list_series: commercial
+      # Read-only listings used by the operations console and pack builder.
+      # No mutation, no dispatch; promoted for the consumer face.
+      list_events: commercial
+      list_alert_rules: commercial
+      list_channels: commercial
 
   # Scheduler: task/schedule CRUD + execution. Internal.
   cron:
@@ -142,7 +147,8 @@ groups:
       unlink_entity_datasource: internal
       # --- entity collections (workspace state) ---
       create_entity_collection: internal
-      list_entity_collections: internal
+      # Read-only listing; the rest of the collection surface stays internal.
+      list_entity_collections: commercial
       get_entity_collection: internal
       update_entity_collection: internal
       delete_entity_collection: internal
@@ -201,16 +207,27 @@ groups:
   # Internal.
   dashboard:
     level: internal
+    tools:
+      # Both open the SQLite store in read-only mode (`mode=ro`, SELECT only).
+      list_databases: commercial
+      query_table: commercial
 
   # Routing infrastructure over data-fetch upstreams (config writes, tool
   # calls, health transport flips). Internal.
   gateway:
     level: internal
+    tools:
+      # Read-only listings of configured data MCPs and their tools.
+      list_data_mcps: commercial
+      list_data_mcp_tools: commercial
 
   # Research bundle workspace (CRUD, report generation, pipeline refresh).
   # Internal.
   research:
     level: internal
+    tools:
+      # Read-only listing of persisted research bundles.
+      list: commercial
 
   # Workflow engine (manifest CRUD + runs). Internal.
   workflow:

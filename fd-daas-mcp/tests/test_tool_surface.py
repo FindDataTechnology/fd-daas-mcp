@@ -25,7 +25,7 @@ def test_manifest_shape():
     assert m["server"] == "fd-daas-mcp"
     assert set(m["groups"]) == set(registry.SOURCES)
     skills = m["skills"]
-    assert len(skills["consume"]) == 8 and len(skills["create"]) == 5
+    assert len(skills["consume"]) == 9 and len(skills["create"]) == 5
     assert set(m["hosts"]) == {
         "shared-readonly-catalog", "per-deployment-workspace", "local-stdio",
     }
