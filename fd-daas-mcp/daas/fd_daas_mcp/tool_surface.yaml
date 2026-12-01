@@ -28,6 +28,9 @@
 # registry.py); it is graded at group level and is excused from the ghost check
 # when skipped.
 manifest_version: 1
+# Consumer-face budget (facet-mcp-foundation / mcp-surface-contract): raising it
+# is an explicit, review-visible manifest edit.
+max_consumer_tools: 29
 server: fd-daas-mcp
 updated: '2026-10-13'
 
