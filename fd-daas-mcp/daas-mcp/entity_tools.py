@@ -69,6 +69,11 @@ def get_entity(
         if e is None:
             key = f"{entity_type}/{code}" if (entity_type and code) else f"id {entity_id}"
             return {"success": False, "error": f"entity {key} not found"}
+        # Relationships are enrichment from the gateway (list_relationships needs
+        # a natural key). Attached additively; absent/unavailable => empty lists.
+        if entity_type and code:
+            e["relationships"] = svc.list_relationships(entity_type, code, "outgoing")
+            e["relationships_incoming"] = svc.list_relationships(entity_type, code, "incoming")
         return _ok({"entity": e})
     except Exception as e:
         return _err(e)

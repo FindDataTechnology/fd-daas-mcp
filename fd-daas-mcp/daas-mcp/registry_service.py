@@ -1048,6 +1048,33 @@ class RegistryService:
             return None
         return [self._normalize_gateway_entity(d) for d in items if isinstance(d, dict)]
 
+    def list_relationships(
+        self, entity_type: str, code: str, direction: str = "outgoing"
+    ) -> list[dict]:
+        """List an entity's relationships via the gateway's ``list_relationships``.
+
+        Returns the relationship rows (relation_type + the other endpoint), or
+        ``[]`` when the gateway is unavailable or the call fails. Enrichment,
+        never identity — a failure here must not fail the caller.
+        """
+        sync_call = self._load_gateway_sync()
+        if sync_call is None:
+            return []
+        try:
+            resp = sync_call(
+                "fd-open-data-mcp",
+                "list_relationships",
+                json.dumps(
+                    {"entity_type": entity_type, "code": code, "direction": direction}
+                ),
+            )
+        except Exception:
+            return []
+        if not isinstance(resp, dict) or "error" in resp:
+            return []
+        data = resp.get("result")
+        return data if isinstance(data, list) else []
+
     @staticmethod
     def _normalize_gateway_entity(data: dict) -> dict:
         """Map a gateway entity dict to the daas entity shape so callers see
