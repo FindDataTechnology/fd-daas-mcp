@@ -1,6 +1,6 @@
 # DAAS - Data As a Service
 
-> **Facet (谦面) product line** · the local self-hosted data platform line of [FindData](https://www.finddatatech.cloud/products/facet) — one SQLite file behind a consolidated MCP server.
+> **Wire (柏讯) product line** · the local self-hosted data platform line of [FindData](https://www.finddatatech.cloud/products/wire) — one SQLite file behind a consolidated MCP server.
 
 > 📖 **Quick Start**: [QUICKSTART.md](QUICKSTART.md) (curl → install → ask your AI) · 中文文档: [README.zh-CN.md](README.zh-CN.md)
 
