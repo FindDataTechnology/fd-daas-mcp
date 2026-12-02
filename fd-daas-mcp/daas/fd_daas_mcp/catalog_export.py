@@ -28,6 +28,14 @@ Serving modes:
   gated by ``DAAS_CATALOG_TOKEN`` bearer when set (same posture as the MCP
   server's BearerAuthMiddleware: unset token = open).
 
+Attested-computation connector (paas change ``knowledge-daas-attested`` 5.2):
+``--serve`` also answers ``GET /indicators/<indicator>?limit=N`` with
+``{"result": {indicator, count, points:[{date,value}]}}``. The series is read
+straight from ``observations`` ordered by date, so two reads of an unchanged
+library return byte-identical results (the attester re-fetches and compares).
+``limit`` returns an immutable *earliest-prefix* snapshot — the caller's
+canonical way to pin a deterministic slice while the live tail keeps moving.
+
 No writes, ever — the export opens the SQLite library read-only.
 """
 from __future__ import annotations
@@ -44,8 +52,8 @@ from datetime import datetime, timezone
 ANCHOR_KINDS = ("indicator", "source", "entity")
 
 
-def _rows(db: sqlite3.Connection, sql: str) -> list[dict]:
-    cur = db.execute(sql)
+def _rows(db: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
+    cur = db.execute(sql, params)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
@@ -105,37 +113,102 @@ def export_catalog(db_path: str) -> dict:
     }
 
 
-def _serve(db_path: str, host: str, port: int) -> None:
+MAX_INDICATOR_POINTS = 5000
+
+
+def export_indicator(db_path: str, indicator: str, limit: int | None = None) -> dict:
+    """Project one observation series to the attested-computation result shape.
+
+    Deterministic by construction: rows are ordered by ``(date, source,
+    function_name)`` and ``limit`` keeps the *earliest* prefix, so a pinned
+    slice stays byte-identical while the live tail keeps growing. Unknown
+    indicators raise ``KeyError`` (the handler maps it to 404).
+    """
+    if limit is not None:
+        if not isinstance(limit, int) or limit < 1 or limit > MAX_INDICATOR_POINTS:
+            raise ValueError(f"limit must be an integer in [1, {MAX_INDICATOR_POINTS}]")
+    sql = (
+        "SELECT date, value FROM observations WHERE indicator = ? "
+        "ORDER BY date ASC, source ASC, function_name ASC"
+    )
+    params: tuple = (indicator,)
+    if limit is not None:
+        sql += " LIMIT ?"
+        params += (limit,)
+    uri = f"file:{db_path}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as db:
+        points = _rows(db, sql, params)
+    if not points:
+        raise KeyError(indicator)
+    return {"indicator": indicator, "count": len(points), "points": points}
+
+
+def _make_server(db_path: str, host: str, port: int):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, unquote, urlparse
 
     token = os.environ.get("DAAS_CATALOG_TOKEN", "").strip()
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 — stdlib naming
-            if self.path.split("?")[0].rstrip("/") not in ("/catalog.json", "", "/"):
-                self.send_error(404)
-                return
-            if token:
-                provided = self.headers.get("Authorization", "")
-                if provided != f"Bearer {token}":
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", "Bearer")
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"error":"unauthorized"}')
-                    return
-            body = json.dumps(export_catalog(db_path), ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
+        def _authorized(self) -> bool:
+            return not token or self.headers.get("Authorization", "") == f"Bearer {token}"
+
+        def _json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "max-age=60")
             self.end_headers()
             self.wfile.write(body)
 
+        def _unauthorized(self) -> None:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", "Bearer")
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"unauthorized"}')
+
+        def do_GET(self):  # noqa: N802 — stdlib naming
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/")
+            if path not in ("", "/", "/catalog.json") and not path.startswith("/indicators/"):
+                self.send_error(404)
+                return
+            if not self._authorized():
+                self._unauthorized()
+                return
+            if path in ("", "/", "/catalog.json"):
+                self._json(200, export_catalog(db_path))
+                return
+            indicator = unquote(path[len("/indicators/"):])
+            if not indicator:
+                self.send_error(404)
+                return
+            raw_limit = parse_qs(parsed.query).get("limit", [None])[0]
+            try:
+                limit = int(raw_limit) if raw_limit is not None else None
+            except ValueError:
+                self._json(400, {"error": "invalid_limit"})
+                return
+            try:
+                payload = export_indicator(db_path, indicator, limit)
+            except KeyError:
+                self._json(404, {"error": "unknown_indicator", "detail": indicator})
+                return
+            except ValueError as err:
+                self._json(400, {"error": "invalid_limit", "detail": str(err)})
+                return
+            self._json(200, {"result": payload})
+
         def log_message(self, fmt, *args):  # keep the quiet posture
             sys.stderr.write(f"[catalog-export] {fmt % args}\n")
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
-    sys.stderr.write(f"[catalog-export] serving {db_path} on http://{host}:{port}/catalog.json\n")
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def _serve(db_path: str, host: str, port: int) -> None:
+    httpd = _make_server(db_path, host, port)
+    sys.stderr.write(f"[catalog-export] serving {db_path} on http://{host}:{port}/\n")
     httpd.serve_forever()
 
 

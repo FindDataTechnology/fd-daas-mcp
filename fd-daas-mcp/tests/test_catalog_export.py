@@ -16,7 +16,6 @@ import pytest
 
 from daas.fd_daas_mcp import catalog_export
 
-
 DDL = """
 CREATE TABLE indicator_rules (
   id INTEGER PRIMARY KEY, name TEXT, indicator_name TEXT, datasource TEXT,
@@ -96,3 +95,86 @@ def test_disabled_and_series_never_leak(seeded_db):
 def test_ids_are_stable_primary_key_derived(seeded_db):
     ids = {a["id"] for a in catalog_export.export_catalog(seeded_db)["anchors"]}
     assert ids == {"ind-1", "ind-2", "src-1", "ent-1", "ent-2"}
+
+
+# ── attested-computation indicator face (paas knowledge-daas-attested 5.2) ──
+
+OBS_DDL = """
+CREATE TABLE observations (
+  source TEXT, function_name TEXT, indicator TEXT, date TEXT, value TEXT
+);
+"""
+
+
+@pytest.fixture()
+def series_db(tmp_path):
+    db_path = tmp_path / "daas.db"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(OBS_DDL)
+        db.executemany(
+            "INSERT INTO observations (source,function_name,indicator,date,value) VALUES (?,?,?,?,?)",
+            [
+                ("astock", "hist", "600519_ma5", "2020-01-03", "1.1"),
+                ("astock", "hist", "600519_ma5", "2020-01-02", "1.0"),
+                ("astock", "hist", "600519_ma5", "2020-01-06", "1.2"),
+                ("astock", "hist", "other", "2020-01-02", "9.9"),
+            ],
+        )
+        db.commit()
+    return str(db_path)
+
+
+def test_export_indicator_deterministic_and_ordered(series_db):
+    first = catalog_export.export_indicator(series_db, "600519_ma5")
+    second = catalog_export.export_indicator(series_db, "600519_ma5")
+    assert first == second
+    assert [p["date"] for p in first["points"]] == ["2020-01-02", "2020-01-03", "2020-01-06"]
+    assert first["count"] == 3
+
+
+def test_export_indicator_limit_is_immutable_earliest_prefix(series_db):
+    pinned = catalog_export.export_indicator(series_db, "600519_ma5", limit=2)
+    with sqlite3.connect(series_db) as db:
+        db.execute(
+            "INSERT INTO observations (source,function_name,indicator,date,value) VALUES (?,?,?,?,?)",
+            ("astock", "hist", "600519_ma5", "2020-01-07", "1.3"),
+        )
+        db.commit()
+    # A later append must not move the pinned prefix; the unpinned tail moves.
+    assert catalog_export.export_indicator(series_db, "600519_ma5", limit=2) == pinned
+    assert catalog_export.export_indicator(series_db, "600519_ma5")["count"] == 4
+
+
+def test_export_indicator_unknown_and_bad_limit(series_db):
+    with pytest.raises(KeyError):
+        catalog_export.export_indicator(series_db, "nope")
+    with pytest.raises(ValueError):
+        catalog_export.export_indicator(series_db, "600519_ma5", limit=0)
+
+
+def test_serve_indicator_route_returns_result(series_db, monkeypatch):
+    import threading
+
+    import urllib.request
+
+    monkeypatch.setenv("DAAS_CATALOG_TOKEN", "t0k")
+    server = catalog_export._make_server(series_db, "127.0.0.1", 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/indicators/600519_ma5?limit=2",
+            headers={"Authorization": "Bearer t0k"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as res:
+            body = __import__("json").load(res)
+        assert body["result"]["count"] == 2
+        assert body["result"]["points"][0]["date"] == "2020-01-02"
+
+        with pytest.raises(urllib.error.HTTPError) as unauth:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/indicators/600519_ma5", timeout=5)
+        assert unauth.value.code == 401
+    finally:
+        server.shutdown()
+        server.server_close()
