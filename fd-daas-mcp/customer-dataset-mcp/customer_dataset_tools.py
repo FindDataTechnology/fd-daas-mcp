@@ -371,10 +371,20 @@ def _build_where(filters: Optional[list], columns: list[str]) -> tuple[str, list
     return (" AND ".join(clauses), params) if clauses else ("", [])
 
 
-def _build_order(sort: Optional[list], columns: list[str]) -> str:
+def _stable_order(order_keys: list[str]) -> str:
+    """Deterministic default order for LIMIT/OFFSET pages: the declared primary
+    key, else the content hash. Without an ORDER BY the database's physical row
+    order decides which rows a page sees, so a concurrent write (or a plan
+    switch) shifts rows across page boundaries and pages duplicate/skip rows."""
+    return " ORDER BY " + ", ".join(_quote(k) for k in order_keys)
+
+
+def _build_order(sort: Optional[list], columns: list[str],
+                 tie_break: Optional[list[str]] = None) -> str:
     if not sort:
         return ""
     parts: list[str] = []
+    explicit: set = set()
     for s in sort:
         if not isinstance(s, dict):
             raise CustomerDatasetError(f"排序项必须是对象: {s!r}")
@@ -385,6 +395,12 @@ def _build_order(sort: Optional[list], columns: list[str]) -> str:
         if direction not in ("asc", "desc"):
             raise CustomerDatasetError(f"非法排序方向: {direction!r}（允许 asc/desc）")
         parts.append(f"{_quote(col)} {direction.upper()}")
+        explicit.add(col)
+    # Explicit sort values may tie; a stable key keeps equal-valued rows from
+    # jumping between pages.
+    for key in tie_break or ():
+        if key not in explicit:
+            parts.append(_quote(key))
     return " ORDER BY " + ", ".join(parts)
 
 
@@ -1428,9 +1444,11 @@ class CustomerDatasetService:
         table = _table_name(dataset_key) if include_corrected else _table_name(dataset_key, "__base")
         columns = [c["name"] for c in (meta.columns_json or [])]
         pk_columns = list(meta.pk_columns_json or [])
+        order_keys = pk_columns or ["__row_hash"]
         collist = ", ".join(_quote(c) for c in columns + ["__row_hash"])
         rows = _raw_query_all(
-            f"SELECT {collist} FROM {_quote(table)} LIMIT ? OFFSET ?", (limit, offset)
+            f"SELECT {collist} FROM {_quote(table)}{_stable_order(order_keys)}"
+            " LIMIT ? OFFSET ?", (limit, offset)
         )
         total = _raw_query_one(f"SELECT COUNT(*) FROM {_quote(table)}")[0]
         out_rows = []
@@ -1443,6 +1461,7 @@ class CustomerDatasetService:
             "columns": meta.columns_json or [{"name": c, "type": "TEXT"} for c in columns],
             "rows": out_rows,
             "total": int(total),
+            "order_by": order_keys,
         }
 
     def query(
@@ -1498,7 +1517,14 @@ class CustomerDatasetService:
 
         limit = max(1, min(int(limit), QUERY_ROW_CAP))
         offset = max(0, int(offset))
-        order_sql = _build_order(sort, columns)
+        order_keys = pk_columns or ["__row_hash"]
+        if sort:
+            order_sql = _build_order(sort, columns, tie_break=order_keys)
+            explicit = [s.get("column") for s in sort if isinstance(s, dict)]
+            order_by = explicit + [k for k in order_keys if k not in explicit]
+        else:
+            order_sql = _stable_order(order_keys)
+            order_by = list(order_keys)
         collist = ", ".join(_quote(c) for c in columns + ["__row_hash"])
         rows = _raw_query_timed(
             f"SELECT {collist} FROM {_quote(table)}{where_sql}{order_sql}"
@@ -1524,6 +1550,7 @@ class CustomerDatasetService:
             "limit": limit,
             "offset": offset,
             "truncated": int(total) > offset + len(out_rows),
+            "order_by": order_by,
         }
 
     def aggregate(

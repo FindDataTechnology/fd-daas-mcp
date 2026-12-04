@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
 _DAAS_MCP = Path(__file__).resolve().parents[1] / "daas-mcp"
 sys.path.insert(0, str(_DAAS_MCP))
@@ -147,6 +148,59 @@ class TestQuery:
 
         full = t["customer_dataset_query"](dataset_key=key, sort=[{"column": "id", "dir": "asc"}])
         assert full["truncated"] is False
+
+    def test_explicit_sort_gets_pk_tie_break(self):
+        """Equal sort values need a stable tie-break, or the page boundary is
+        decided by physical row order. Rows are inserted out of key order so
+        the two orders differ."""
+        key = _key("q")
+        _seed(key, rows=[{"id": i, "region": "r", "amount": float(i), "note": None}
+                         for i in (5, 1, 4, 2, 3)])
+        t = _t()
+        r = t["customer_dataset_query"](
+            dataset_key=key, sort=[{"column": "region", "dir": "asc"}])
+        assert r["order_by"] == ["region", "id"]
+        assert [row["id"] for row in r["rows"]] == [1, 2, 3, 4, 5]
+
+    @staticmethod
+    def _relocate_first_row(key: str) -> None:
+        """Delete id 1 and re-insert it at the end (what a PG UPDATE does
+        physically): the key set is unchanged, the physical order is not."""
+        with get_database().engine.begin() as conn:
+            conn.execute(text(f'DELETE FROM "cust_{key}" WHERE id = 1'))
+            conn.execute(text(
+                f'INSERT INTO "cust_{key}" (id, region, amount, note, __row_hash)'
+                " VALUES (1, 'r', 1.0, NULL, 'relocated')"))
+
+    def test_preview_paging_is_stable_without_sort(self):
+        """No-sort LIMIT/OFFSET over a physically reordered relation must not
+        skip rows: the old unordered page 2 shifted and never returned id 3."""
+        key = _key("q")
+        _seed(key, rows=[{"id": i, "region": "r", "amount": float(i), "note": None}
+                         for i in range(1, 7)])
+        t = _t()
+        first = t["customer_dataset_preview"](dataset_key=key, limit=2, offset=0)
+        assert [r["id"] for r in first["rows"]] == [1, 2]
+        assert first["order_by"] == ["id"]
+
+        self._relocate_first_row(key)
+
+        second = t["customer_dataset_preview"](dataset_key=key, limit=2, offset=2)
+        assert [r["id"] for r in second["rows"]] == [3, 4]
+
+    def test_query_paging_is_stable_without_sort(self):
+        key = _key("q")
+        _seed(key, rows=[{"id": i, "region": "r", "amount": float(i), "note": None}
+                         for i in range(1, 7)])
+        t = _t()
+        first = t["customer_dataset_query"](dataset_key=key, limit=2, offset=0)
+        assert [r["id"] for r in first["rows"]] == [1, 2]
+        assert first["order_by"] == ["id"]
+
+        self._relocate_first_row(key)
+
+        second = t["customer_dataset_query"](dataset_key=key, limit=2, offset=2)
+        assert [r["id"] for r in second["rows"]] == [3, 4]
 
     def test_rows_carry_row_id_anchors(self):
         key = _key("q")
