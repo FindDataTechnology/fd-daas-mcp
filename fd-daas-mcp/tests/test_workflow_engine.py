@@ -162,3 +162,59 @@ steps:
     r2 = wt.resume(run_id=r["resume_token"], approved=True)
     assert r2["status"] == "completed"
     assert [s["id"] for s in r2["steps"]] == ["s2"]
+
+
+def test_continue_with_failure_is_partial_not_completed(monkeypatch):
+    _fresh_db()
+
+    def fake_dispatch(step, args):
+        if step["tool"] == "boom":
+            return {"error": "kapow"}
+        return {"result": {"ok": True}}
+
+    monkeypatch.setattr(wt, "_dispatch_step", fake_dispatch)
+    wt.register(name="continuewf", manifest_yaml="""
+name: continuewf
+steps:
+  - {id: s1, server: fd-open-data-mcp, tool: good}
+  - {id: s2, server: fd-open-data-mcp, tool: boom, on_failure: continue}
+  - {id: s3, server: fd-open-data-mcp, tool: good2}
+outputs:
+  ok: "$steps.s1.result.ok"
+""")
+    r = wt.run(name="continuewf")
+    assert r["status"] == "partial", r
+    assert [s["status"] for s in r["steps"]] == ["completed", "failed", "completed"]
+    assert r["outputs"] == {"ok": True}  # only successful results used
+
+
+def test_continue_output_referencing_failed_step_is_marked(monkeypatch):
+    _fresh_db()
+
+    def fake_dispatch(step, args):
+        if step["tool"] == "boom":
+            return {"error": "kapow"}
+        return {"result": {"ok": True}}
+
+    monkeypatch.setattr(wt, "_dispatch_step", fake_dispatch)
+    wt.register(name="continuebadout", manifest_yaml="""
+name: continuebadout
+steps:
+  - {id: s1, server: fd-open-data-mcp, tool: good}
+  - {id: s2, server: fd-open-data-mcp, tool: boom, on_failure: continue}
+outputs:
+  missing: "$steps.s2.result.ok"
+""")
+    r = wt.run(name="continuebadout")
+    assert r["status"] == "partial", r
+    assert "outputs" not in r  # no silent None value
+    assert "outputs_error" in r, r
+
+
+def test_local_tool_returning_error_dict_is_a_failure(monkeypatch):
+    _fresh_db()
+    monkeypatch.setattr(
+        wt, "_sibling_tools", lambda: {"daas_broken": lambda **kw: {"error": "upstream down"}}
+    )
+    out = wt._dispatch_step({"server": "fd-daas-mcp", "tool": "daas_broken"}, {})
+    assert out == {"error": "upstream down"}, out

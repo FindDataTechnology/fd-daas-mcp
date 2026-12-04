@@ -165,6 +165,27 @@ def run_rule(name: str) -> dict:
             res = {"ok": False, "channel": ch, "error": f"{type(e).__name__}: {e}"}
         results.append(res)
 
+    fired_ok = [r for r in results if r.get("ok")]
+    if not fired_ok:
+        # Nothing delivered: record the attempt as delivery_failed and leave
+        # state/cooldown untouched so the next evaluation retries.
+        db.record_delivery_failure(
+            rule_id=rule.id,
+            value_json={"latest": latest, "prev": ctx.get("prev"), "date": ctx.get("date")},
+            message_rendered=message,
+            channels_results_json=results,
+        )
+        return {
+            "rule": name,
+            "fired": False,
+            "delivery_failed": True,
+            "latest": latest,
+            "message": message,
+            "channels": results,
+            "ok_channels": 0,
+            "total_channels": len(results),
+        }
+
     db.record_firing(
         rule_id=rule.id,
         value_json={"latest": latest, "prev": ctx.get("prev"), "date": ctx.get("date")},
@@ -173,7 +194,6 @@ def run_rule(name: str) -> dict:
         new_state=True,
         latest_value=latest,
     )
-    fired_ok = [r for r in results if r.get("ok")]
     return {
         "rule": name,
         "fired": True,

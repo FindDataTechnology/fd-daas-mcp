@@ -428,6 +428,29 @@ class AlertDatabase:
         finally:
             session.close()
 
+    def record_delivery_failure(
+        self,
+        rule_id: int,
+        value_json: dict,
+        message_rendered: str,
+        channels_results_json: list,
+    ) -> None:
+        """Record a fired-but-undelivered attempt without advancing rule state
+        or last_fired_at, so the next evaluation retries (no silent loss)."""
+        session = self.get_session()
+        try:
+            session.add(
+                AlertEvent(
+                    rule_id=rule_id,
+                    value_json={**value_json, "delivery_failed": True},
+                    message_rendered=message_rendered,
+                    channels_results_json=channels_results_json,
+                )
+            )
+            session.commit()
+        finally:
+            session.close()
+
     def update_state(self, rule_id: int, new_state: bool, latest_value) -> None:
         """Update only the rule's last_state/last_value (no event row) — used when
         a rule evaluates false (so on_change can detect the next transition)."""

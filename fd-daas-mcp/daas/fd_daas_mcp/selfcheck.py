@@ -374,16 +374,30 @@ def _check_default_db_not_in_package() -> dict[str, Any]:
     return {"name": "default-db-not-in-package", "ok": ok, "detail": detail}
 
 
-def _gateway_health_line() -> str:
-    """Best-effort gateway health probe line for the selfcheck report.
+def _health_verdict(upstreams: list[dict]) -> tuple[str, str]:
+    """Classify a gateway_health upstream list as (flag, state).
 
-    Unlike :func:`run_invariants` (which is fully offline), this helper
-    touches the network: it pings each enabled gateway upstream's HTTP
-    endpoint and auto-flips transport on failure/recovery (mirroring the
-    client-pool fallback). A degraded upstream is a **warning**, not a
-    failure — the gateway may be intentionally down when selfcheck runs
-    (e.g. CI without the data-fetch server). Never raises; returns a
-    ``[SKIP]`` line if the probe module is unavailable or errored.
+    state: ``all_down`` (every probed upstream unreachable), ``partial``,
+    ``ok``, or ``unknown`` (nothing probed — e.g. stdio-only upstreams).
+    """
+    probed = [u for u in upstreams if u.get("reachable") is not None]
+    unreachable = [u for u in probed if not u.get("reachable")]
+    if not probed:
+        return "OK", "unknown"
+    if len(unreachable) == len(probed):
+        return "DEGRADED", "all_down"
+    if unreachable:
+        return "DEGRADED", "partial"
+    return "OK", "ok"
+
+
+def _gateway_health_line() -> dict:
+    """Best-effort gateway health probe for the selfcheck report.
+
+    Returns ``{"line": <report line>, "state": <_health_verdict state>}``.
+    Unlike :func:`run_invariants` (fully offline), this touches the network:
+    it pings each enabled gateway upstream and auto-flips transport on
+    failure/recovery. Never raises; an unavailable probe yields state ``skip``.
     """
     gateway = Path(__file__).resolve().parents[2] / "gateway-mcp"
     if str(gateway) not in sys.path:
@@ -391,25 +405,33 @@ def _gateway_health_line() -> str:
     try:
         from gateway_tools import gateway_health_sync  # type: ignore
     except Exception as e:  # noqa: BLE001
-        return f"[SKIP] gateway-health: probe unavailable ({type(e).__name__}: {e})"
+        return {"line": f"[SKIP] gateway-health: probe unavailable ({type(e).__name__}: {e})", "state": "skip"}
     try:
         result = gateway_health_sync()
     except Exception as e:  # noqa: BLE001
-        return f"[SKIP] gateway-health: probe errored ({type(e).__name__}: {e})"
+        return {"line": f"[SKIP] gateway-health: probe errored ({type(e).__name__}: {e})", "state": "skip"}
     ups = result.get("upstreams", [])
     if not ups:
-        return "[OK] gateway-health: no enabled upstreams to probe"
-    degraded = [u for u in ups if "degraded" in u.get("action", "")]
+        return {"line": "[OK] gateway-health: no enabled upstreams to probe", "state": "unknown"}
+    flag, state = _health_verdict(ups)
     line = "; ".join(
         f"{u['name']}={u.get('transport_after', u.get('transport_before'))}"
         f"({u.get('action', '?')})"
         for u in ups
     )
-    flag = "DEGRADED" if degraded else "OK"
-    return f"[{flag}] gateway-health: {len(ups)} upstream(s): {line}"
+    return {"line": f"[{flag}] gateway-health: {len(ups)} upstream(s): {line}", "state": state}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """Run offline invariants + a best-effort gateway probe.
+
+    ``--allow-degraded`` / ``--offline`` keep exit 0 even when every gateway
+    upstream is unreachable (pure-offline CI); without it, all-down is a
+    failure so a dead production gateway cannot masquerade as PASSED.
+    """
+    argv = sys.argv[1:] if argv is None else argv
+    allow_degraded = "--allow-degraded" in argv or "--offline" in argv
+
     result = run_invariants()
     for c in result["checks"]:
         flag = "OK" if c["ok"] else "FAIL"
@@ -417,12 +439,16 @@ def main() -> int:
     print(f"\ntotal: {result['tool_count']} tools across {len(result['group_counts'])} groups")
     # Best-effort gateway health probe (network). Runs after the offline
     # invariants so a degraded upstream never masks an invariant failure.
-    print(_gateway_health_line())
-    if result["ok"]:
-        print("\n=== SELF-CHECK PASSED ===")
-        return 0
-    print("\n=== SELF-CHECK FAILED ===")
-    return 1
+    health = _gateway_health_line()
+    print(health["line"])
+    if not result["ok"]:
+        print("\n=== SELF-CHECK FAILED ===")
+        return 1
+    if health["state"] == "all_down" and not allow_degraded:
+        print("\n=== SELF-CHECK FAILED (all gateway upstreams unreachable) ===")
+        return 1
+    print("\n=== SELF-CHECK PASSED ===")
+    return 0
 
 
 if __name__ == "__main__":

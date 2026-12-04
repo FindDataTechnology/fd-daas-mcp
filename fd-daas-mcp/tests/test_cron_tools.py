@@ -204,3 +204,69 @@ def test_create_task_list_db_tasks_and_delete_task():
     listed2 = _run(cron_server.list_db_tasks())
     assert "zz_test_task" not in [t["name"] for t in listed2["tasks"]]
     _cleanup_cron()
+
+
+def test_db_task_nonzero_exit_marks_execution_failed(stub_scheduler_jobs):
+    _cleanup_cron()
+    assert _run(cron_server.create_task(name="zz_test_fail", command="exit 3", timeout=5))["success"]
+    sid = _run(
+        cron_server.create_schedule(
+            name="zz_test_fail_sched", cron="*/5 * * * *", task="zz_test_fail"
+        )
+    )["schedule_id"]
+    assert _run(cron_server.run_now(sid)).get("success") is True
+    row = _run(cron_server.list_executions(schedule_id=sid))["executions"][0]
+    assert row["status"] == "failed", row
+    assert "rc=3" in (row["output"] or "")
+    _cleanup_cron()
+
+
+def test_db_task_timeout_marks_execution_failed(stub_scheduler_jobs):
+    _cleanup_cron()
+    assert _run(cron_server.create_task(name="zz_test_slow", command="sleep 5", timeout=1))["success"]
+    sid = _run(
+        cron_server.create_schedule(
+            name="zz_test_slow_sched", cron="*/5 * * * *", task="zz_test_slow"
+        )
+    )["schedule_id"]
+    assert _run(cron_server.run_now(sid)).get("success") is True
+    row = _run(cron_server.list_executions(schedule_id=sid))["executions"][0]
+    assert row["status"] == "failed", row
+    assert "timeout" in (row["output"] or "").lower()
+    _cleanup_cron()
+
+
+def test_overlapping_trigger_records_skipped(stub_scheduler_jobs):
+    _cleanup_cron()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking():
+        started.set()
+        release.wait(10)
+        return "done"
+
+    cron_registry.register_task("zz_test_block", blocking)
+    sid = _run(
+        cron_server.create_schedule(
+            name="zz_test_block_sched", cron="*/5 * * * *", task="zz_test_block"
+        )
+    )["schedule_id"]
+
+    t = threading.Thread(target=lambda: _run(cron_server.run_now(sid)))
+    t.start()
+    try:
+        assert started.wait(5), "blocking task never started"
+        # Second trigger while the first is in flight must not run concurrently.
+        assert _run(cron_server.run_now(sid)).get("success") is True
+    finally:
+        release.set()
+        t.join(10)
+
+    statuses = [
+        e["status"]
+        for e in _run(cron_server.list_executions(schedule_id=sid))["executions"]
+    ]
+    assert "completed" in statuses and "skipped" in statuses, statuses
+    cron_registry.TASKS.pop("zz_test_block", None)
+    _cleanup_cron()

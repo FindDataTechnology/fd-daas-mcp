@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.jobstores.base import JobLookupError
+from apscheduler.events import EVENT_JOB_MISSED
 
 from agent_runner import execute_task
 from database import get_session
-from models import Schedule
+from models import Execution, Schedule
 
 logger = logging.getLogger(__name__)
 
@@ -17,11 +18,31 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 
 
+def _record_missed(event) -> None:
+    """Persist a skipped execution when APScheduler drops a misfired run."""
+    job_id = getattr(event, "job_id", "") or ""
+    if not job_id.startswith("schedule:"):
+        return
+    schedule_id = job_id.split(":", 1)[1]
+    session = get_session()
+    try:
+        session.add(Execution(
+            schedule_id=schedule_id,
+            status="skipped",
+            output=f"misfire: {getattr(event, 'exception', 'missed run window')}",
+            finished_at=datetime.now(timezone.utc),
+        ))
+        session.commit()
+    finally:
+        session.close()
+
+
 def get_scheduler() -> BackgroundScheduler:
     """Get or create the global background scheduler."""
     global _scheduler
     if _scheduler is None:
         _scheduler = BackgroundScheduler()
+        _scheduler.add_listener(_record_missed, EVENT_JOB_MISSED)
         _scheduler.start()
         logger.info("APScheduler started")
     return _scheduler
@@ -50,6 +71,8 @@ def load_schedules() -> None:
                     args=[s.id],
                     replace_existing=True,
                     name=s.name,
+                    max_instances=1,
+                    coalesce=True,
                 )
 
                 # Update next_run_at
@@ -82,6 +105,8 @@ def add_schedule_job(schedule: Schedule) -> None:
         args=[schedule.id],
         replace_existing=True,
         name=schedule.name,
+        max_instances=1,
+        coalesce=True,
     )
 
     job = scheduler.get_job(job_id)

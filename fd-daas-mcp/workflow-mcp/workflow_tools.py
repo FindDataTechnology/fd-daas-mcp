@@ -205,9 +205,13 @@ def _dispatch_step(step: dict, args: dict) -> dict:
         if fn is None:
             return {"error": f"local tool {tool!r} not registered"}
         try:
-            return {"result": fn(**args)}
+            out = fn(**args)
         except Exception as exc:  # noqa: BLE001 - step errors are captured, not raised
             return {"error": f"{type(exc).__name__}: {exc}"}
+        # A local tool signals failure with {"error": ...}; do not wrap it as success.
+        if isinstance(out, dict) and "error" in out:
+            return {"error": out["error"]}
+        return {"result": out}
     return {"error": f"unknown server {server!r}"}
 
 
@@ -274,6 +278,21 @@ def _execute(session, run, workflow, manifest: dict, params: dict, results: dict
                 _pause(session, run, params, results, idx + 1)
                 return _summary(run, "paused", step_results, None)
             # continue → record and move on
+
+    failed_steps = [s for s in step_results if s["status"] == "failed"]
+    if failed_steps:
+        # on_failure=continue absorbed failures: the run is partial, not completed.
+        # Outputs may only use successful step results (missing refs are surfaced,
+        # not silently interpolated to None).
+        run.status = "partial"
+        run.finished_at = _now()
+        try:
+            outputs = interpolate(manifest.get("outputs") or {}, params=params, results=results, env=env)
+        except (KeyError, ValueError, TypeError) as exc:
+            summary = _summary(run, "partial", step_results, None)
+            summary["outputs_error"] = f"outputs reference unavailable step result: {exc}"
+            return summary
+        return _summary(run, "partial", step_results, outputs)
 
     run.status = "completed"
     run.finished_at = _now()

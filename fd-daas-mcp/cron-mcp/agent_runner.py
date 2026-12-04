@@ -3,6 +3,7 @@
 import logging
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -12,26 +13,48 @@ from registry import get_task
 
 logger = logging.getLogger(__name__)
 
+# In-flight guard: one execution per schedule at a time (max_instances=1).
+_INFLIGHT: set[str] = set()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+class TaskFailure(RuntimeError):
+    """A DB task exited non-zero, timed out, or could not run."""
+
+
+def _claim(schedule_id: str) -> bool:
+    with _INFLIGHT_LOCK:
+        if schedule_id in _INFLIGHT:
+            return False
+        _INFLIGHT.add(schedule_id)
+        return True
+
+
+def _release(schedule_id: str) -> None:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT.discard(schedule_id)
+
 
 def _run_db_task(task: Task) -> str:
-    """Execute a DB-backed task as a subprocess. Returns stdout or error message."""
+    """Execute a DB-backed task as a subprocess. Returns stdout; raises
+    TaskFailure on non-zero exit, timeout, or launch error."""
     logger.info("Running DB task '%s': %s", task.name, task.command)
     try:
         result = subprocess.run(
             task.command,
             capture_output=True, text=True, timeout=task.timeout, shell=True,
         )
-        if result.returncode != 0:
-            logger.error("DB task '%s' failed (rc=%d): %s", task.name, result.returncode, result.stderr)
-            return f"FAILED (rc={result.returncode}): {result.stderr.strip()}"
-        logger.info("DB task '%s' OK, %d chars", task.name, len(result.stdout))
-        return result.stdout.strip()
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         logger.error("DB task '%s' timed out after %ds", task.name, task.timeout)
-        return f"TIMEOUT after {task.timeout}s"
-    except Exception as e:
+        raise TaskFailure(f"timeout after {task.timeout}s") from e
+    except Exception as e:  # noqa: BLE001 - surfaced as a failed execution
         logger.exception("DB task '%s' error", task.name)
-        return f"ERROR: {e}"
+        raise TaskFailure(f"{type(e).__name__}: {e}") from e
+    if result.returncode != 0:
+        logger.error("DB task '%s' failed (rc=%d): %s", task.name, result.returncode, result.stderr)
+        raise TaskFailure(f"rc={result.returncode}: {result.stderr.strip()}")
+    logger.info("DB task '%s' OK, %d chars", task.name, len(result.stdout))
+    return result.stdout.strip()
 
 
 def _resolve_task(task_name: str):
@@ -64,6 +87,7 @@ def execute_task(schedule_id: str) -> None:
     """
     session = get_session()
     execution: Optional[Execution] = None
+    claimed = False
 
     try:
         schedule = session.query(Schedule).filter(Schedule.id == schedule_id).first()
@@ -74,6 +98,19 @@ def execute_task(schedule_id: str) -> None:
         if not schedule.enabled:
             logger.info("Schedule %s is disabled, skipping", schedule_id)
             return
+
+        if not _claim(schedule_id):
+            # Overlap: another run is in flight. Record it, do not run concurrently.
+            logger.warning("Schedule %s already running, recording skipped", schedule_id)
+            session.add(Execution(
+                schedule_id=schedule_id,
+                status="skipped",
+                output="skipped: previous run still in flight",
+                finished_at=datetime.now(timezone.utc),
+            ))
+            session.commit()
+            return
+        claimed = True
 
         # Create execution record
         execution = Execution(
@@ -117,4 +154,6 @@ def execute_task(schedule_id: str) -> None:
             execution.finished_at = datetime.now(timezone.utc)
             session.commit()
     finally:
+        if claimed:
+            _release(schedule_id)
         session.close()

@@ -209,3 +209,76 @@ def test_run_rule_no_fire_writes_no_event(monkeypatch):
     rule = alert_tools.get_alert_rule("zz_test_nofire")
     assert rule["last_state"] is False
     _cleanup_alerts()
+
+
+def test_run_rule_all_channels_failed_does_not_advance_state(monkeypatch):
+    """All channels failing must leave the rule retryable (no fired state), and
+    the undelivered attempt is recorded with a delivery_failed marker."""
+    _cleanup_alerts()
+    _seed_observations("zz_test_allfail", [("2024-01-01", "60"), ("2024-01-02", "80")])
+
+    monkeypatch.setattr(
+        engine,
+        "_channel_send",
+        lambda ch, msg, ctx: {"ok": False, "channel": ch, "error": "down"},
+    )
+    alert_tools.create_alert_rule(
+        name="zz_test_allfail",
+        condition="latest > 70",
+        channels=["telegram"],
+        source_table="observations",
+        series_filter_json={"source": "zz_test_allfail"},
+        fire_mode="on_change",
+    )
+
+    out = alert_tools.run_rule("zz_test_allfail")
+    assert out.get("fired") is False, out
+    assert out.get("delivery_failed") is True, out
+
+    # State must not advance: on_change still sees None, no last_fired_at.
+    rule = alert_tools.get_alert_rule("zz_test_allfail")
+    assert rule["last_state"] is None
+    assert rule["last_fired_at"] is None
+
+    events = alert_tools.list_events(rule_name="zz_test_allfail")
+    assert len(events["events"]) == 1, events
+    assert events["events"][0]["value"].get("delivery_failed") is True
+
+    # Next evaluation retries instead of being eaten by state/cooldown.
+    second = alert_tools.run_rule("zz_test_allfail")
+    assert second.get("delivery_failed") is True, second
+    assert len(alert_tools.list_events(rule_name="zz_test_allfail")["events"]) == 2
+    _cleanup_alerts()
+
+
+def test_run_rule_partial_success_records_fired(monkeypatch):
+    """One delivered channel is enough to record fired; the failed channel is
+    still visible in the event's channels_results."""
+    _cleanup_alerts()
+    _seed_observations("zz_test_partial", [("2024-01-01", "60"), ("2024-01-02", "80")])
+
+    def _send(ch, msg, ctx):
+        return {"ok": ch == "telegram", "channel": ch, **({} if ch == "telegram" else {"error": "down"})}
+
+    monkeypatch.setattr(engine, "_channel_send", _send)
+    alert_tools.create_alert_rule(
+        name="zz_test_partial",
+        condition="latest > 70",
+        channels=["telegram", "slack"],
+        source_table="observations",
+        series_filter_json={"source": "zz_test_partial"},
+        fire_mode="on_change",
+    )
+
+    out = alert_tools.run_rule("zz_test_partial")
+    assert out.get("fired") is True, out
+    assert out["ok_channels"] == 1 and out["total_channels"] == 2
+
+    rule = alert_tools.get_alert_rule("zz_test_partial")
+    assert rule["last_state"] is True
+    assert rule["last_fired_at"] is not None
+
+    ev = alert_tools.list_events(rule_name="zz_test_partial")["events"][0]
+    statuses = {c["channel"]: c["ok"] for c in ev["channels_results"]}
+    assert statuses == {"telegram": True, "slack": False}
+    _cleanup_alerts()
