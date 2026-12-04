@@ -1,6 +1,8 @@
 """Agent runner — executes scheduled tasks and records results."""
 
 import logging
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -13,7 +15,7 @@ from registry import get_task
 
 logger = logging.getLogger(__name__)
 
-# In-flight guard: one execution per schedule at a time (max_instances=1).
+# In-flight guard: one execution per schedule at a time.
 _INFLIGHT: set[str] = set()
 _INFLIGHT_LOCK = threading.Lock()
 
@@ -37,24 +39,39 @@ def _release(schedule_id: str) -> None:
 
 def _run_db_task(task: Task) -> str:
     """Execute a DB-backed task as a subprocess. Returns stdout; raises
-    TaskFailure on non-zero exit, timeout, or launch error."""
+    TaskFailure on non-zero exit, timeout, or launch error.
+
+    The task runs in its own session/process group so a timeout kills the
+    whole tree, not just the shell (which would orphan grandchildren)."""
     logger.info("Running DB task '%s': %s", task.name, task.command)
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             task.command,
-            capture_output=True, text=True, timeout=task.timeout, shell=True,
+            shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
         )
+    except Exception as e:  # noqa: BLE001 - surfaced as a failed execution
+        logger.exception("DB task '%s' failed to start", task.name)
+        raise TaskFailure(f"launch error: {type(e).__name__}: {e}") from e
+    try:
+        stdout, stderr = proc.communicate(timeout=task.timeout)
     except subprocess.TimeoutExpired as e:
         logger.error("DB task '%s' timed out after %ds", task.name, task.timeout)
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001 - group may already be gone
+            proc.kill()
+        proc.communicate()
         raise TaskFailure(f"timeout after {task.timeout}s") from e
     except Exception as e:  # noqa: BLE001 - surfaced as a failed execution
         logger.exception("DB task '%s' error", task.name)
+        proc.kill()
         raise TaskFailure(f"{type(e).__name__}: {e}") from e
-    if result.returncode != 0:
-        logger.error("DB task '%s' failed (rc=%d): %s", task.name, result.returncode, result.stderr)
-        raise TaskFailure(f"rc={result.returncode}: {result.stderr.strip()}")
-    logger.info("DB task '%s' OK, %d chars", task.name, len(result.stdout))
-    return result.stdout.strip()
+    if proc.returncode != 0:
+        logger.error("DB task '%s' failed (rc=%d): %s", task.name, proc.returncode, stderr)
+        raise TaskFailure(f"rc={proc.returncode}: {(stderr or '').strip()}")
+    logger.info("DB task '%s' OK, %d chars", task.name, len(stdout or ""))
+    return (stdout or "").strip()
 
 
 def _resolve_task(task_name: str):

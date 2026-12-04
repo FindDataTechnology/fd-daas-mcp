@@ -252,8 +252,12 @@ def _execute(session, run, workflow, manifest: dict, params: dict, results: dict
     for idx in range(start_index, len(steps) + 1):
         step = steps[idx - 1]
         sid = step["id"]
-        args = interpolate_args(step.get("args") or {}, params=params, results=results, env=env)
-        result = _dispatch_step(step, args)
+        try:
+            args = interpolate_args(step.get("args") or {}, params=params, results=results, env=env)
+            result = _dispatch_step(step, args)
+        except Exception as exc:  # noqa: BLE001 - a bad ref/dispatch fails only this step
+            # e.g. args referencing a failed step, or a raising upstream call.
+            result = {"error": f"{type(exc).__name__}: {exc}"}
         ok = isinstance(result, dict) and "error" not in result
         result_value = result.get("result") if isinstance(result, dict) else result
         error = None if ok else (result.get("error") if isinstance(result, dict) else str(result))

@@ -21,6 +21,7 @@ import asyncio
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,6 +33,7 @@ sys.path.insert(0, str(_CRON_MCP))
 # would call get_scheduler() -> BackgroundScheduler.start(). Patching it (and
 # shutdown_scheduler, registered via atexit) to no-ops mirrors the registry's
 # `suppress=True` path and keeps the suite thread-free.
+import agent_runner as cron_agent_runner  # noqa: E402
 import scheduler as cron_scheduler  # noqa: E402
 cron_scheduler.load_schedules = lambda *a, **k: None  # type: ignore[assignment]
 cron_scheduler.shutdown_scheduler = lambda *a, **k: None  # type: ignore[assignment]
@@ -270,3 +272,54 @@ def test_overlapping_trigger_records_skipped(stub_scheduler_jobs):
     assert "completed" in statuses and "skipped" in statuses, statuses
     cron_registry.TASKS.pop("zz_test_block", None)
     _cleanup_cron()
+
+
+def test_timeout_kills_whole_process_group(monkeypatch):
+    class FakeProc:
+        pid = 12345
+        returncode = None
+
+        def communicate(self, timeout=None):
+            if timeout is not None:
+                raise cron_agent_runner.subprocess.TimeoutExpired("cmd", timeout)
+            return ("", "")
+
+    captured: dict = {}
+
+    def fake_popen(*a, **k):
+        captured.update(k)
+        return FakeProc()
+
+    killed: list = []
+    monkeypatch.setattr(cron_agent_runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cron_agent_runner.os, "getpgid", lambda pid: 777)
+    monkeypatch.setattr(cron_agent_runner.os, "killpg", lambda pg, sig: killed.append((pg, sig)))
+
+    task = SimpleNamespace(name="zz_test_tree", command="sleep 99", timeout=1)
+    with pytest.raises(cron_agent_runner.TaskFailure):
+        cron_agent_runner._run_db_task(task)
+
+    assert captured.get("start_new_session") is True
+    assert killed == [(777, cron_agent_runner.signal.SIGKILL)]
+
+
+def test_schedule_job_allows_overlap_to_reach_claim(monkeypatch):
+    """max_instances must be >1 so a scheduled overlap enters execute_task and
+    its claim records a skipped row (max_instances=1 would drop it silently)."""
+    class FakeScheduler:
+        kwargs: dict = {}
+
+        def add_job(self, *a, **k):
+            self.kwargs = k
+
+        def get_job(self, job_id):
+            return None
+
+    fake = FakeScheduler()
+    monkeypatch.setattr(cron_scheduler, "get_scheduler", lambda: fake)
+    schedule = SimpleNamespace(
+        id="zz_test_sched", cron_expr="*/5 * * * *", timezone="UTC", name="zz_test_sched"
+    )
+    cron_scheduler.add_schedule_job(schedule)
+    assert fake.kwargs["max_instances"] > 1
+    assert fake.kwargs["coalesce"] is True

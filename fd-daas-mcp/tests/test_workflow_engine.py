@@ -20,10 +20,10 @@ if str(_WF_MCP) not in sys.path:
     sys.path.insert(0, str(_WF_MCP))
 
 # cron-mcp also ships a bare ``database`` module and workflow-mcp a
-# ``workflow_tools`` (both imported first in the full suite, claiming their
-# ``sys.modules`` names). Load workflow-mcp's modules explicitly and pin them so
-# workflow_tools' own ``from database import get_database`` resolves here, not
-# to cron's database or workflow-mcp's workflow_tools.
+# ``workflow_tools``, so these bare names are process-global. workflow_tools
+# imports ``database``/``manifest`` by bare name at exec time, so register them
+# only while it loads, then restore whatever was there. This keeps this file
+# importable in any collection order (e.g. after test_cron_tools.py).
 def _load_module(name: str, filename: Path):
     spec = importlib.util.spec_from_file_location(name, filename)
     mod = importlib.util.module_from_spec(spec)
@@ -32,9 +32,16 @@ def _load_module(name: str, filename: Path):
     return mod
 
 
+_BARE_NAMES = ("database", "manifest", "workflow_tools")
+_saved_modules = {n: sys.modules.get(n) for n in _BARE_NAMES}
 wdb = _load_module("database", _WF_MCP / "database.py")
 manifest = _load_module("manifest", _WF_MCP / "manifest.py")
 wt = _load_module("workflow_tools", _WF_MCP / "workflow_tools.py")
+for _name, _previous in _saved_modules.items():
+    if _previous is None:
+        sys.modules.pop(_name, None)
+    else:
+        sys.modules[_name] = _previous
 
 
 def _fresh_db() -> str:
@@ -218,3 +225,46 @@ def test_local_tool_returning_error_dict_is_a_failure(monkeypatch):
     )
     out = wt._dispatch_step({"server": "fd-daas-mcp", "tool": "daas_broken"}, {})
     assert out == {"error": "upstream down"}, out
+
+
+def test_args_referencing_failed_step_fails_that_step(monkeypatch):
+    """A later step's args referencing a failed step must fail only that step
+    (KeyError caught) instead of escaping run() and leaving the run 'running'."""
+    _fresh_db()
+
+    def fake_dispatch(step, args):
+        if step["tool"] == "boom":
+            return {"error": "kapow"}
+        return {"result": {"ok": True}}
+
+    monkeypatch.setattr(wt, "_dispatch_step", fake_dispatch)
+    wt.register(name="badref", manifest_yaml="""
+name: badref
+steps:
+  - {id: s1, server: fd-open-data-mcp, tool: boom, on_failure: continue}
+  - {id: s2, server: fd-open-data-mcp, tool: good, on_failure: continue, args: {x: "$steps.s1.result.ok"}}
+  - {id: s3, server: fd-open-data-mcp, tool: good2}
+outputs: {v: "$steps.s3.result.ok"}
+""")
+    r = wt.run(name="badref")
+    assert r["status"] == "partial", r
+    assert [s["status"] for s in r["steps"]] == ["failed", "failed", "completed"]
+    assert "KeyError" in r["steps"][1]["error"]
+
+
+def test_dispatch_exception_is_a_step_failure(monkeypatch):
+    _fresh_db()
+
+    def fake_dispatch(step, args):
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(wt, "_dispatch_step", fake_dispatch)
+    wt.register(name="dispatchboom", manifest_yaml="""
+name: dispatchboom
+steps:
+  - {id: s1, server: fd-open-data-mcp, tool: any}
+""")
+    r = wt.run(name="dispatchboom")
+    assert r["status"] == "failed", r
+    assert r["steps"][0]["status"] == "failed"
+    assert "kaboom" in r["steps"][0]["error"]

@@ -377,9 +377,13 @@ def _check_default_db_not_in_package() -> dict[str, Any]:
 def _health_verdict(upstreams: list[dict]) -> tuple[str, str]:
     """Classify a gateway_health upstream list as (flag, state).
 
-    state: ``all_down`` (every probed upstream unreachable), ``partial``,
-    ``ok``, or ``unknown`` (nothing probed — e.g. stdio-only upstreams).
+    state: ``all_dysfunctional`` (reachable but no upstream serves tools),
+    ``all_down`` (every probed upstream unreachable), ``partial``, ``ok``, or
+    ``unknown`` (nothing probed/smoked — e.g. stdio-only upstreams).
     """
+    smoked = [u for u in upstreams if u.get("functional") is not None]
+    if smoked and not any(u["functional"] for u in smoked):
+        return "FAILED", "all_dysfunctional"
     probed = [u for u in upstreams if u.get("reachable") is not None]
     unreachable = [u for u in probed if not u.get("reachable")]
     if not probed:
@@ -396,14 +400,15 @@ def _gateway_health_line() -> dict:
 
     Returns ``{"line": <report line>, "state": <_health_verdict state>}``.
     Unlike :func:`run_invariants` (fully offline), this touches the network:
-    it pings each enabled gateway upstream and auto-flips transport on
-    failure/recovery. Never raises; an unavailable probe yields state ``skip``.
+    it pings each enabled gateway upstream, then — because reachability is not
+    function — lists that upstream's tools as a smoke test. Never raises; an
+    unavailable/errored probe yields state ``skip`` (treated as failure by main).
     """
     gateway = Path(__file__).resolve().parents[2] / "gateway-mcp"
     if str(gateway) not in sys.path:
         sys.path.insert(0, str(gateway))
     try:
-        from gateway_tools import gateway_health_sync  # type: ignore
+        from gateway_tools import gateway_health_sync, list_data_mcp_tools_sync  # type: ignore
     except Exception as e:  # noqa: BLE001
         return {"line": f"[SKIP] gateway-health: probe unavailable ({type(e).__name__}: {e})", "state": "skip"}
     try:
@@ -413,10 +418,21 @@ def _gateway_health_line() -> dict:
     ups = result.get("upstreams", [])
     if not ups:
         return {"line": "[OK] gateway-health: no enabled upstreams to probe", "state": "unknown"}
+    for u in ups:
+        if u.get("reachable") is False:
+            continue  # no point smoking a dead upstream
+        try:
+            smoke = list_data_mcp_tools_sync(u["name"])
+        except Exception as e:  # noqa: BLE001
+            u["functional"] = False
+            u["smoke_error"] = f"{type(e).__name__}: {e}"
+        else:
+            u["functional"] = bool(smoke.get("tools")) and "error" not in smoke
     flag, state = _health_verdict(ups)
     line = "; ".join(
         f"{u['name']}={u.get('transport_after', u.get('transport_before'))}"
         f"({u.get('action', '?')})"
+        + ("[tool-smoke-failed]" if u.get("functional") is False else "")
         for u in ups
     )
     return {"line": f"[{flag}] gateway-health: {len(ups)} upstream(s): {line}", "state": state}
@@ -444,8 +460,15 @@ def main(argv: list[str] | None = None) -> int:
     if not result["ok"]:
         print("\n=== SELF-CHECK FAILED ===")
         return 1
-    if health["state"] == "all_down" and not allow_degraded:
-        print("\n=== SELF-CHECK FAILED (all gateway upstreams unreachable) ===")
+    state = health["state"]
+    if state == "all_dysfunctional":
+        # Reachable is not functional: every upstream failed the tool smoke.
+        print("\n=== SELF-CHECK FAILED (gateway upstreams reachable but tools failing) ===")
+        return 1
+    if state in ("all_down", "skip") and not allow_degraded:
+        # 'skip' means the probe itself broke — do not report healthy.
+        reason = "all gateway upstreams unreachable" if state == "all_down" else "gateway probe unavailable"
+        print(f"\n=== SELF-CHECK FAILED ({reason}) ===")
         return 1
     print("\n=== SELF-CHECK PASSED ===")
     return 0

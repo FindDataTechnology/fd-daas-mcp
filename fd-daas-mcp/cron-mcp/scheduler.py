@@ -71,7 +71,10 @@ def load_schedules() -> None:
                     args=[s.id],
                     replace_existing=True,
                     name=s.name,
-                    max_instances=1,
+                    # allow the overlapping invocation to reach execute_task's
+                    # claim, which records it as skipped (max_instances=1 would
+                    # silently drop it before any record is written).
+                    max_instances=2,
                     coalesce=True,
                 )
 
@@ -105,7 +108,8 @@ def add_schedule_job(schedule: Schedule) -> None:
         args=[schedule.id],
         replace_existing=True,
         name=schedule.name,
-        max_instances=1,
+        # see load_schedules: >1 so overlap reaches execute_task's claim.
+        max_instances=2,
         coalesce=True,
     )
 
