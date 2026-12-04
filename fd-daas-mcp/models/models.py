@@ -129,6 +129,15 @@ class Execution(Base):
     output = Column(Text, nullable=True)
 
 
+class ScheduleClaim(Base):
+    """Cross-process run claim: the PK makes exactly one replica win a fire."""
+    __tablename__ = "schedule_claims"
+
+    schedule_id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    claimed_at = Column(DateTime, nullable=False)
+
+
 class Task(Base):
     __tablename__ = "tasks"
 

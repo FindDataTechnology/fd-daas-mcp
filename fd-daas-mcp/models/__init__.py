@@ -10,6 +10,7 @@ from models.models import (  # noqa: F401
     # cron-mcp
     Schedule,
     Execution,
+    ScheduleClaim,
     Task,
     # daas-mcp
     DaasSource,

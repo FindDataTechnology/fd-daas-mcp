@@ -5,36 +5,70 @@ import os
 import signal
 import subprocess
 import sys
-import threading
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
+
 from database import get_session
-from models import Execution, Schedule, Task
+from models import Execution, Schedule, ScheduleClaim, Task
 from registry import get_task
 
 logger = logging.getLogger(__name__)
 
-# In-flight guard: one execution per schedule at a time.
-_INFLIGHT: set[str] = set()
-_INFLIGHT_LOCK = threading.Lock()
+# A crashed replica leaves its claim row behind; only steal it after this long.
+# shortcut: fixed lease, bump if a real task can run longer than an hour.
+_CLAIM_LEASE = timedelta(hours=1)
 
 
 class TaskFailure(RuntimeError):
     """A DB task exited non-zero, timed out, or could not run."""
 
 
-def _claim(schedule_id: str) -> bool:
-    with _INFLIGHT_LOCK:
-        if schedule_id in _INFLIGHT:
-            return False
-        _INFLIGHT.add(schedule_id)
-        return True
+def _claim(schedule_id: str) -> Optional[str]:
+    """Take the shared run claim for a schedule. Returns an owner token, or
+    None when another replica holds a live claim.
+
+    The PK on schedule_claims.schedule_id makes the INSERT the atomic decision
+    across processes; an in-process set cannot see sibling replicas."""
+    now = datetime.now(timezone.utc)
+    owner = uuid.uuid4().hex
+    session = get_session()
+    try:
+        try:
+            session.add(ScheduleClaim(schedule_id=schedule_id, owner=owner, claimed_at=now))
+            session.commit()
+            return owner
+        except IntegrityError:
+            session.rollback()
+        # Claim exists: take it over only if its owner died and the lease expired.
+        session.execute(delete(ScheduleClaim).where(
+            ScheduleClaim.schedule_id == schedule_id,
+            ScheduleClaim.claimed_at < now - _CLAIM_LEASE,
+        ))
+        session.add(ScheduleClaim(schedule_id=schedule_id, owner=owner, claimed_at=now))
+        session.commit()
+        return owner
+    except IntegrityError:
+        session.rollback()
+        return None
+    finally:
+        session.close()
 
 
-def _release(schedule_id: str) -> None:
-    with _INFLIGHT_LOCK:
-        _INFLIGHT.discard(schedule_id)
+def _release(schedule_id: str, owner: str) -> None:
+    """Drop our own claim; a re-claimed run by another replica is left alone."""
+    session = get_session()
+    try:
+        session.execute(delete(ScheduleClaim).where(
+            ScheduleClaim.schedule_id == schedule_id,
+            ScheduleClaim.owner == owner,
+        ))
+        session.commit()
+    finally:
+        session.close()
 
 
 def _run_db_task(task: Task) -> str:
@@ -104,7 +138,7 @@ def execute_task(schedule_id: str) -> None:
     """
     session = get_session()
     execution: Optional[Execution] = None
-    claimed = False
+    claim_owner: Optional[str] = None
 
     try:
         schedule = session.query(Schedule).filter(Schedule.id == schedule_id).first()
@@ -116,7 +150,8 @@ def execute_task(schedule_id: str) -> None:
             logger.info("Schedule %s is disabled, skipping", schedule_id)
             return
 
-        if not _claim(schedule_id):
+        claim_owner = _claim(schedule_id)
+        if claim_owner is None:
             # Overlap: another run is in flight. Record it, do not run concurrently.
             logger.warning("Schedule %s already running, recording skipped", schedule_id)
             session.add(Execution(
@@ -127,7 +162,6 @@ def execute_task(schedule_id: str) -> None:
             ))
             session.commit()
             return
-        claimed = True
 
         # Create execution record
         execution = Execution(
@@ -171,6 +205,6 @@ def execute_task(schedule_id: str) -> None:
             execution.finished_at = datetime.now(timezone.utc)
             session.commit()
     finally:
-        if claimed:
-            _release(schedule_id)
+        if claim_owner is not None:
+            _release(schedule_id, claim_owner)
         session.close()
