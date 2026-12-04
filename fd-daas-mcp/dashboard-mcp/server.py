@@ -10,6 +10,7 @@ Exposes tools that Claude Code can invoke directly:
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,8 +85,30 @@ def _init_db():
 _init_db()
 
 
+_KNOWN_DATABASES = ("daas",)
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_ROWS = 500
+
+
+def _clamp_limit(limit: int) -> int:
+    return min(max(int(limit), 1), _MAX_ROWS)
+
+
+def _validate_table(table: str) -> None:
+    if not isinstance(table, str) or not _IDENT_RE.match(table):
+        raise ValueError(f"invalid table name: {table!r}")
+
+
 def _connect(name: str, readonly: bool = True) -> sqlite3.Connection:
-    """Low-level sqlite3 connection for direct table queries."""
+    """Low-level sqlite3 connection for direct table queries.
+
+    `name` is resolved through the allowlist; an unknown database is an error,
+    never a silent fallback to daas.db.
+    """
+    if name not in _KNOWN_DATABASES:
+        raise ValueError(
+            f"unknown database: {name!r} (known: {_KNOWN_DATABASES})"
+        )
     db_path = _get_db_url().replace("sqlite:///", "")
     if readonly:
         uri = f"file:{db_path}?mode=ro"
@@ -96,7 +119,7 @@ def _connect(name: str, readonly: bool = True) -> sqlite3.Connection:
 @app.tool
 def list_databases() -> str:
     """List all known SQLite databases in the MCP directory with table counts."""
-    known = ["daas"]
+    known = _KNOWN_DATABASES
     result = []
     for name in known:
         try:
@@ -114,8 +137,15 @@ def list_databases() -> str:
 
 @app.tool
 def query_table(database: str, table: str, limit: int = 50, offset: int = 0) -> str:
-    """Run a read-only query against a database table. Returns rows as JSON."""
+    """Run a read-only query against a database table. Returns rows as JSON.
+
+    `limit` is clamped to 1..500 and `offset` to >=0; the response reports the
+    values actually applied.
+    """
     try:
+        _validate_table(table)
+        limit = _clamp_limit(limit)
+        offset = max(int(offset), 0)
         conn = _connect(database)
         cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()]
         rows = conn.execute(f'SELECT * FROM "{table}" LIMIT ? OFFSET ?', (limit, offset)).fetchall()
@@ -166,8 +196,9 @@ def list_datasources() -> str:
 
 @app.tool
 def get_executions(database: str = "daas", limit: int = 50, schedule_id: str = "") -> str:
-    """Get cron execution history from a database."""
+    """Get cron execution history from a database (limit clamped to 1..500)."""
     try:
+        limit = _clamp_limit(limit)
         conn = _connect(database)
         if schedule_id:
             rows = conn.execute(

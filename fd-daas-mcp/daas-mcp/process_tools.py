@@ -293,6 +293,7 @@ def extract_text(
         {"schema": schema, "records": all_records}, ensure_ascii=False
     )
     merged, merr = extract_with_retry(model_cfg, merge_system, merge_user, schema)
+    partial = {"partial": True, "failed_chunks": failures} if failures else {}
     if merged is None:
         # ponytail: heuristic merge failed → return the union and flag it
         return {
@@ -300,12 +301,14 @@ def extract_text(
             "count": len(all_records),
             "chunk_count": len(chunks),
             "merge_notes": f"merge pass failed ({merr}); returned union, duplicates possible",
+            **partial,
         }
     return {
         "records": merged,
         "count": len(merged),
         "chunk_count": len(chunks),
         "merge_notes": "merged and deduplicated" if len(merged) < len(all_records) else "merged",
+        **partial,
     }
 
 

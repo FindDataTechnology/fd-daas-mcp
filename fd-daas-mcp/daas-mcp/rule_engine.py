@@ -27,10 +27,12 @@ a follow-up - see openspec/changes/unify-rule-tools):
 """
 from __future__ import annotations
 
-import importlib.util
 import json as _json
+import os
 import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -39,6 +41,20 @@ from daas_database import _REPO_ROOT, _resolve_url
 from sqlalchemy import text as _sqltext
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Keys a `json` rule may carry. Anything else is rejected at create time so a
+# typo cannot silently become an unsatisfiable (and therefore wipe-prone) rule.
+JSON_RULE_KEYS = frozenset(
+    {"entity_type", "exchange", "country_code", "codes", "name_regex"}
+)
+
+
+class RuleNotEvaluable(ValueError):
+    """The rule cannot be evaluated authoritatively.
+
+    Raised instead of returning `[]`: an empty result from an unevaluable rule
+    looks identical to "nothing matched", and the collection sync would then
+    delete every member.
+    """
 
 
 def _validate_identifier(name: str) -> None:
@@ -156,7 +172,10 @@ class RuleEngine:
         cfg = rule.config_json or {}
         target = getattr(rule, "target", "entity_ids")
         if rule_type == "json":
-            return _eval_json(cfg, session)  # already entity ids
+            items = _eval_json(cfg, session)  # already natural keys
+            if limit is not None:
+                items = items[:limit]
+            return items
         if rule_type == "script":
             items = _eval_script(cfg, session, db_url)
         elif rule_type == "position":
@@ -179,61 +198,258 @@ def _eval_json(config: dict, session: Any) -> list[tuple[str, str]]:
     """Apply the declarative filter and return matching natural keys.
 
     Rule keys: entity_type, exchange, country_code, codes (list), name_regex.
-    After the entity-master migration (D5/3.7) there is no local `entities`
-    table, so only the explicit `codes` form is resolvable here; filter-only
-    rules (exchange/country_code/name_regex) need the gateway entity master and
-    return `[]`. Mirrors the legacy `EntityCollectionService._rule_entity_ids`.
+    `codes` is explicit and needs no master. Filter-only rules resolve against
+    the local `entities` table when present, else the fd-open-data-mcp gateway
+    entity master. If neither is available the rule is not evaluable and raises
+    `RuleNotEvaluable` — never `[]` (an empty list would make sync delete every
+    member of the collection).
     """
+    unknown = set(config) - JSON_RULE_KEYS
+    if unknown:
+        raise ValueError(f"unsupported json rule keys: {sorted(unknown)}")
     codes = config.get("codes")
     if codes:
         et = config.get("entity_type") or "stock"
         return [(et, str(c)) for c in codes]
-    # ponytail: filter-only json rules have no local entity master post-migration;
-    # resolve via gateway if ever exercised.
-    return []
+    return _resolve_filter_entities(config, session)
+
+
+def _resolve_filter_entities(
+    config: dict, session: Any
+) -> list[tuple[str, str]]:
+    """Resolve exchange/country_code/name_regex against an entity master."""
+    cols = [
+        r[1]
+        for r in session.execute(_sqltext("PRAGMA table_info(entities)")).fetchall()
+    ]
+    if cols:
+        return _filter_local_entities(config, cols, session)
+    return _filter_gateway_entities(config)
+
+
+def _filter_local_entities(
+    config: dict, cols: list[str], session: Any
+) -> list[tuple[str, str]]:
+    where: list[str] = []
+    params: dict[str, Any] = {}
+    et = config.get("entity_type")
+    if et:
+        where.append("entity_type = :et")
+        params["et"] = et
+    for key in ("exchange", "country_code"):
+        if config.get(key):
+            if key not in cols:
+                raise RuleNotEvaluable(
+                    f"json rule filters on {key!r} but the local entities table "
+                    f"has no such column"
+                )
+            where.append(f"{key} = :{key}")
+            params[key] = config[key]
+    rx = config.get("name_regex")
+    if rx:
+        name_cols = [
+            c for c in ("name", "name_en", "name_zh", "aliases", "ticker", "code")
+            if c in cols
+        ]
+        if not name_cols:
+            raise RuleNotEvaluable(
+                "json rule uses name_regex but the local entities table has no "
+                "name-like column"
+            )
+        where.append("(" + " OR ".join(f"{c} REGEXP :rx" for c in name_cols) + ")")
+        params["rx"] = rx
+    sql = "SELECT entity_type, code FROM entities"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    rows = session.execute(_sqltext(sql), params).fetchall()
+    return [(r[0], str(r[1])) for r in rows]
+
+
+def _filter_gateway_entities(config: dict) -> list[tuple[str, str]]:
+    """Resolve a filter-only json rule via the fd-open-data-mcp entity master.
+
+    Enumerates all pages (the gateway returns no total) so a truncated page can
+    never masquerade as the complete match set.
+    """
+    et = config.get("entity_type") or "stock"
+    sync_call = _load_gateway_sync()
+    if sync_call is None:
+        raise RuleNotEvaluable(
+            "filter-only json rule needs an entity master, and the "
+            "fd-open-data-mcp gateway is unavailable"
+        )
+    entities: list[dict] = []
+    page = 500
+    offset = 0
+    while True:
+        try:
+            resp = sync_call(
+                "fd-open-data-mcp",
+                "list_entities",
+                _json.dumps({"entity_type": et, "limit": page, "offset": offset}),
+            )
+        except Exception as e:
+            raise RuleNotEvaluable(f"entity master lookup failed: {e}") from e
+        if not isinstance(resp, dict) or "error" in resp:
+            raise RuleNotEvaluable(
+                f"entity master lookup failed: {resp!r}"
+            )
+        data = resp.get("result")
+        if not isinstance(data, list):
+            raise RuleNotEvaluable(f"entity master returned {type(data).__name__}")
+        entities.extend(d for d in data if isinstance(d, dict))
+        if len(data) < page:
+            break
+        offset += page
+        if offset > 20000:
+            raise RuleNotEvaluable("entity master too large to enumerate safely")
+    rx = config.get("name_regex")
+    out: list[tuple[str, str]] = []
+    for e in entities:
+        meta = e.get("metadata") or {}
+        if config.get("exchange") and meta.get("exchange") != config["exchange"]:
+            continue
+        if config.get("country_code") and meta.get("country_code") != config["country_code"]:
+            continue
+        if rx:
+            hay = " ".join(
+                str(e.get(k) or "")
+                for k in ("name_en", "name_zh", "code", "ticker")
+            ) + " " + str(meta.get("aliases") or "")
+            if re.search(rx, hay) is None:
+                continue
+        out.append((e.get("entity_type") or et, str(e.get("code"))))
+    return out
+
+
+def _load_gateway_sync():
+    """Lazily load the sync gateway bridge (`call_data_mcp_sync`), or None.
+
+    Mirrors RegistryService._load_gateway_sync: the bridge's directory is not
+    on sys.path at tool-call time, so insert it temporarily.
+    """
+    try:
+        gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway-mcp")
+        if gateway_dir not in sys.path:
+            sys.path.insert(0, gateway_dir)
+        from gateway_tools import call_data_mcp_sync  # type: ignore
+
+        return call_data_mcp_sync
+    except Exception:
+        return None
 
 
 # ── script rule ─────────────────────────────────────────────────
 
 
-def _eval_script(
-    config: dict, session: Any, db_url: Optional[str]
-) -> list:
-    """Load a Python rule script, call `members(ctx)`, return the raw item list.
+# Script rules run in a child process: bounded by a wall-clock timeout and a
+# hard cap on returned items so a script cannot hang or exhaust the server's
+# memory. A full container sandbox is out of scope (see change design).
+_SCRIPT_DIR = (_REPO_ROOT / "rules").resolve()
+_SCRIPT_TIMEOUT_SECONDS = int(os.environ.get("DAAS_RULE_SCRIPT_TIMEOUT", "30"))
+_SCRIPT_MAX_RESULTS = int(os.environ.get("DAAS_RULE_SCRIPT_MAX_RESULTS", "10000"))
 
-    `config`: {"script_path": "<repo-root-relative or absolute>", "function": "members"}.
-    The script runs with a read-only `RuleContext`. Normalization to entity ids
-    (per `target`) is applied by `RuleEngine.evaluate`, not here.
+_SCRIPT_RUNNER = r"""
+import importlib.util
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from rule_engine import RuleContext  # noqa: E402
+
+script_path, fn_name, db_url = sys.argv[2], sys.argv[3], sys.argv[4]
+max_results = int(sys.argv[5])
+spec = importlib.util.spec_from_file_location("daas_rule_script", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+fn = getattr(mod, fn_name, None)
+if not callable(fn):
+    print(json.dumps({"error": f"script must define a callable {fn_name}(ctx)"}))
+    sys.exit(3)
+ctx = RuleContext(db_url)
+try:
+    result = fn(ctx)
+finally:
+    ctx.close()
+result = result if result is not None else []
+if not isinstance(result, list):
+    print(json.dumps({"error": "members() must return a list"}))
+    sys.exit(4)
+if len(result) > max_results:
+    print(json.dumps({"error": f"result exceeds max {max_results} (got {len(result)})"}))
+    sys.exit(5)
+print(json.dumps(result, default=str))
+"""
+
+
+def _resolve_script_path(script_path: Any) -> Path:
+    """Resolve a rule script path, enforced to stay under `rules/`.
+
+    Absolute paths and `..` escapes are rejected (`resolve()` runs before the
+    containment check, so a symlink cannot escape either).
     """
-    script_path = config.get("script_path")
-    if not script_path:
+    if not isinstance(script_path, str) or not script_path:
         raise ValueError("script rule config requires 'script_path'")
-    fn_name = config.get("function", "members")
-
-    p = Path(script_path)
-    if not p.is_absolute():
-        p = (_REPO_ROOT / script_path).resolve()
+    if Path(script_path).is_absolute():
+        raise ValueError(
+            f"script_path must be relative to {_SCRIPT_DIR}, got absolute "
+            f"{script_path!r}"
+        )
+    p = (_REPO_ROOT / script_path).resolve()
+    if p != _SCRIPT_DIR and _SCRIPT_DIR not in p.parents:
+        raise ValueError(
+            f"script_path must stay under {_SCRIPT_DIR}, got {script_path!r}"
+        )
     if not p.exists():
         raise FileNotFoundError(
             f"rule script not found: {script_path!r} (resolved to {p})"
         )
-    spec = importlib.util.spec_from_file_location(
-        f"daas_rule_script_{p.stem}_{abs(hash(p)) % 100000}", p
-    )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    fn = getattr(mod, fn_name, None)
-    if not callable(fn):
-        raise TypeError(
-            f"rule script {script_path!r} must define a callable `{fn_name}(ctx)`"
-        )
+    return p
 
-    ctx = RuleContext(db_url or str(session.bind.url))
+
+def _eval_script(
+    config: dict, session: Any, db_url: Optional[str]
+) -> list:
+    """Run a Python rule script in a subprocess and return its `members(ctx)`.
+
+    `config`: {"script_path": "<repo-relative path under rules/>", "function": "members"}.
+    The script runs with a read-only `RuleContext` in a child process bounded
+    by `_SCRIPT_TIMEOUT_SECONDS` and `_SCRIPT_MAX_RESULTS`. Normalization to
+    entity ids (per `target`) is applied by `RuleEngine.evaluate`, not here.
+    """
+    p = _resolve_script_path(config.get("script_path"))
+    fn_name = config.get("function", "members")
+    cmd = [
+        sys.executable,
+        "-c",
+        _SCRIPT_RUNNER,
+        str(Path(__file__).resolve().parent),  # daas-mcp dir for RuleContext
+        str(p),
+        fn_name,
+        db_url or str(session.bind.url),
+        str(_SCRIPT_MAX_RESULTS),
+    ]
     try:
-        result = fn(ctx)
-    finally:
-        ctx.close()
-    return result if result is not None else []
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=_SCRIPT_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"rule script timed out after {_SCRIPT_TIMEOUT_SECONDS}s"
+        ) from e
+    if proc.returncode in (3, 4):
+        raise TypeError(proc.stdout.strip() or proc.stderr.strip())
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"rule script failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    try:
+        result = _json.loads(proc.stdout)
+    except _json.JSONDecodeError as e:
+        raise RuntimeError(f"rule script returned invalid output: {proc.stdout!r}") from e
+    if isinstance(result, dict) and "error" in result:
+        raise RuntimeError(result["error"])
+    return result
 
 
 def _normalize_to_entity_ids(items: list, session: Any) -> list[tuple[str, str]]:

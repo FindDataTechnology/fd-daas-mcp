@@ -22,7 +22,7 @@ import process_tools as T
 from daas_database import get_database
 from models import EntityCollection, IndicatorCollection, ProcessResult, Rule
 from process_database import validate_identifier
-from rule_engine import RuleEngine
+from rule_engine import JSON_RULE_KEYS, RuleEngine, _resolve_script_path
 
 _RULE_TYPES = {"json", "script", "position", "llm"}
 _TARGETS = {"entity_ids", "indicator_names", "rows"}
@@ -55,17 +55,16 @@ def _parse_config(config_json: Any) -> dict:
 def _validate_config(rule_type: str, target: str, config: dict, session) -> None:
     """Type-specific config validation (raises ValueError on bad config)."""
     if rule_type == "script":
-        from pathlib import Path
-        from daas_database import _REPO_ROOT
-
-        sp = config.get("script_path")
-        if not sp:
-            raise ValueError("script rule config requires 'script_path'")
-        p = Path(sp)
-        if not p.is_absolute():
-            p = (_REPO_ROOT / sp).resolve()
-        if not p.exists():
-            raise FileNotFoundError(f"rule script not found: {sp!r} (resolved to {p})")
+        _resolve_script_path(config.get("script_path"))
+    elif rule_type == "json":
+        if target != "entity_ids":
+            raise ValueError(
+                "json rules require target='entity_ids' "
+                f"(got {target!r}); filter codes never match indicator names"
+            )
+        unknown = set(config) - JSON_RULE_KEYS
+        if unknown:
+            raise ValueError(f"unsupported json rule keys: {sorted(unknown)}")
     elif rule_type == "llm":
         st = config.get("source_table")
         tc = config.get("text_column")
@@ -193,14 +192,19 @@ def update_rule(
         rule = session.query(Rule).filter(Rule.name == name).first()
         if rule is None:
             return {"error": f"rule not found: {name}"}
+        new_type = rule_type or rule.rule_type
+        new_target = target or rule.target
         if config_json is not None:
             config = _parse_config(config_json)
-            _validate_config(rule_type or rule.rule_type, target or rule.target, config, session)
             rule.config_json = config
         if rule_type is not None:
             rule.rule_type = rule_type
         if target is not None:
             rule.target = target
+        if rule_type is not None or target is not None or config_json is not None:
+            # Validate the *effective* combination, not just a new config, so
+            # changing only rule_type/target cannot bypass the type/target gate.
+            _validate_config(new_type, new_target, rule.config_json or {}, session)
         if description is not None:
             rule.description = description
         if enabled is not None:
@@ -324,9 +328,9 @@ def _run_llm_rows(rule: Rule, session, batch: int, persist: bool) -> dict:
 
     processed = 0
     failed = 0
+    first_failed_rowid: Optional[int] = None
     max_rowid = last_rowid
     for rowid, text in rows:
-        max_rowid = max(max_rowid, rowid)
         result = T.extract_text(text or "", schema, prompt=prompt, model=model, max_chars=max_chars)
         if persist:
             existing = (
@@ -338,11 +342,13 @@ def _run_llm_rows(rule: Rule, session, batch: int, persist: bool) -> dict:
                 )
                 .first()
             )
-            payload = (
-                {"records": result["records"], "count": result.get("count", 0)}
-                if "records" in result
-                else {"error": result.get("error", "unknown"), "detail": result.get("detail")}
-            )
+            if "records" in result:
+                payload = {"records": result["records"], "count": result.get("count", 0)}
+                if result.get("partial"):
+                    payload["partial"] = True
+                    payload["failed_chunks"] = result.get("failed_chunks", [])
+            else:
+                payload = {"error": result.get("error", "unknown"), "detail": result.get("detail")}
             if existing is None:
                 session.add(
                     ProcessResult(
@@ -358,8 +364,12 @@ def _run_llm_rows(rule: Rule, session, batch: int, persist: bool) -> dict:
                 existing.model = model
         if "records" in result:
             processed += 1
+            if first_failed_rowid is None:
+                max_rowid = max(max_rowid, rowid)
         else:
             failed += 1
+            if first_failed_rowid is None:
+                first_failed_rowid = rowid
 
     if persist:
         config["last_rowid"] = max_rowid
@@ -374,7 +384,10 @@ def _run_llm_rows(rule: Rule, session, batch: int, persist: bool) -> dict:
         "processed": processed,
         "failed": failed,
         "next_rowid": max_rowid,
-        "up_to_date": len(rows) < batch,
+        "failed_rowid": first_failed_rowid,
+        # A failed row keeps the cursor before it, so it is retried next run and
+        # the batch is not "up to date" even when fewer than `batch` rows came back.
+        "up_to_date": len(rows) < batch and first_failed_rowid is None,
     }
 
 

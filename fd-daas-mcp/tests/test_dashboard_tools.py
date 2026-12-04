@@ -123,8 +123,8 @@ def test_query_table_reads_rows(tmp_path, monkeypatch):
     assert out["total"] >= 1
     assert "zz_test_qt" in [r["slug"] for r in out["rows"]]
 
-    # Pagination: limit=0 returns no rows but total still reflects the count.
-    page0 = json.loads(dashboard_server.query_table("daas", "dashboards", limit=0))
+    # Pagination: offset beyond the end returns no rows but total is stable.
+    page0 = json.loads(dashboard_server.query_table("daas", "dashboards", limit=50, offset=1000))
     assert page0["rows"] == []
     assert page0["total"] >= 1
 
@@ -132,3 +132,31 @@ def test_query_table_reads_rows(tmp_path, monkeypatch):
     bad = json.loads(dashboard_server.query_table("daas", "no_such_table"))
     assert "error" in bad
     _cleanup_dashboards()
+
+
+def test_query_table_clamps_limit_and_rejects_unknown_database(tmp_path, monkeypatch):
+    monkeypatch.setattr(dashboard_database, "_DASH_DIR", tmp_path)
+    _cleanup_dashboards()
+    _register(slug="zz_test_clamp")
+
+    huge = json.loads(dashboard_server.query_table("daas", "dashboards", limit=10**9))
+    assert "error" not in huge, huge
+    assert huge["limit"] == 500, huge
+    neg = json.loads(dashboard_server.query_table("daas", "dashboards", limit=10, offset=-5))
+    assert neg["offset"] == 0, neg
+
+    # Unknown database is an error, never a silent fallback to daas.db.
+    unknown = json.loads(dashboard_server.query_table("customer_b", "dashboards"))
+    assert "error" in unknown and "unknown database" in unknown["error"], unknown
+
+    # Invalid table identifiers are refused.
+    evil = json.loads(dashboard_server.query_table("daas", 'dashboards" OR 1=1 --'))
+    assert "error" in evil, evil
+    _cleanup_dashboards()
+
+
+def test_get_executions_clamps_limit():
+    out = json.loads(dashboard_server.get_executions("daas", limit=10**9))
+    assert "error" not in out, out
+    unknown = json.loads(dashboard_server.get_executions("customer_b"))
+    assert "error" in unknown and "unknown database" in unknown["error"], unknown

@@ -1678,6 +1678,23 @@ class EntityCollectionService:
         db_url = str(self._session.bind.url)
         intended_keys = set(RuleEngine.evaluate(rule_obj, self._session, db_url))
         rule_kind = rule_obj.rule_type
+        if not intended_keys and current_keys:
+            # A legitimately-empty rule and an unevaluable one are
+            # indistinguishable downstream; removing every member on an empty
+            # result is the data-loss bug. Require an explicit manual clear.
+            return {
+                "success": False,
+                "action": "aborted_empty_result",
+                "name": coll.name,
+                "error": (
+                    "rule evaluated to no members; refusing to remove all "
+                    f"{len(current_keys)} existing members (clear manually if "
+                    "this is intended)"
+                ),
+                "added": [],
+                "removed": [],
+                "unchanged": len(current_keys),
+            }
         to_add = intended_keys - current_keys
         to_remove = current_keys - intended_keys
         unchanged = len(intended_keys & current_keys)
@@ -2064,6 +2081,20 @@ class IndicatorCollectionService:
             }
         db_url = str(self._session.bind.url)
         intended_names = {str(n) for n in RuleEngine.evaluate(rule_obj, self._session, db_url)}
+        if not intended_names and current_ids:
+            return {
+                "success": False,
+                "action": "aborted_empty_result",
+                "name": coll.name,
+                "error": (
+                    "rule evaluated to no indicator names; refusing to remove "
+                    f"all {len(current_ids)} existing members (clear manually "
+                    "if this is intended)"
+                ),
+                "added": [],
+                "removed": [],
+                "unchanged": len(current_ids),
+            }
         # Resolve intended names -> indicator ids (unknown names skipped).
         name_to_id: dict[str, int] = {}
         for name in intended_names:

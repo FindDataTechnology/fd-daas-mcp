@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
+import uuid
 from pathlib import Path
+
+import pytest
 
 _DAAS_MCP = Path(__file__).resolve().parents[1] / "daas-mcp"
 sys.path.insert(0, str(_DAAS_MCP))
@@ -44,10 +46,20 @@ def _seed_indicators() -> None:
     sess.commit()
 
 
+_RULES = Path(__file__).resolve().parents[2] / "rules"
+
+
+@pytest.fixture(autouse=True)
+def _clean_rule_scripts():
+    yield
+    for p in _RULES.glob("zz_test_*.py"):
+        p.unlink(missing_ok=True)
+
+
 def _write_names_script(names: list[str]) -> str:
-    p = Path(tempfile.mkdtemp()) / "indicators.py"
+    p = _RULES / f"zz_test_{uuid.uuid4().hex}.py"
     p.write_text(f"def members(ctx):\n    return {names!r}\n")
-    return str(p)
+    return f"rules/{p.name}"
 
 
 def _make_rule(script_path: str, name: str = "zz_test_ind_rule") -> int:
@@ -88,7 +100,7 @@ def test_sync_removes_non_matching_indicators():
     tools["create_indicator_collection"](name="zz_test_ind_rm", rule_id=rid)
     tools["sync_indicator_collection"](name="zz_test_ind_rm")
     # Rewrite the script to drop zz_ind_b, then re-sync.
-    Path(script).write_text("def members(ctx):\n    return ['zz_ind_a']\n")
+    Path(_RULES.parent / script).write_text("def members(ctx):\n    return ['zz_ind_a']\n")
     out = tools["sync_indicator_collection"](name="zz_test_ind_rm")
     assert "zz_ind_b" in out["removed"], out
     assert _member_names(tools, "zz_test_ind_rm") == {"zz_ind_a"}

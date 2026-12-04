@@ -9,6 +9,7 @@ the imports, then removed.
 from __future__ import annotations
 
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,8 +19,24 @@ sys.path.insert(0, str(_DAAS_MCP))
 from daas_database import get_database  # noqa: E402
 from models import EntityCollection, ProcessResult, Rule  # noqa: E402
 import process_tools  # noqa: E402
+import rule_engine  # noqa: E402
 import rule_tools  # noqa: E402
 sys.path.remove(str(_DAAS_MCP))
+
+_RULES = Path(__file__).resolve().parents[2] / "rules"
+
+
+@pytest.fixture(autouse=True)
+def _clean_rule_scripts():
+    yield
+    for p in _RULES.glob("zz_test_*.py"):
+        p.unlink(missing_ok=True)
+
+
+def _write_rule_script(code: str) -> str:
+    p = _RULES / f"zz_test_{uuid.uuid4().hex}.py"
+    p.write_text(code)
+    return f"rules/{p.name}"
 
 
 def _make_scraw_table() -> str:
@@ -107,12 +124,69 @@ def test_create_rule_llm_validates_source_table_and_column():
 
 
 def test_create_rule_script_validates_file():
+    # Missing relative path under rules/ -> not found.
     res = rule_tools.create_rule(
         name="zz_test_script_bad",
         rule_type="script",
-        config_json='{"script_path":"/nope/missing.py"}',
+        config_json='{"script_path":"rules/zz_nope_missing.py"}',
     )
     assert "error" in res and "not found" in res["error"], res
+    # Absolute paths are refused outright (sandbox boundary).
+    res = rule_tools.create_rule(
+        name="zz_test_script_abs",
+        rule_type="script",
+        config_json='{"script_path":"/tmp/evil.py"}',
+    )
+    assert "error" in res and "absolute" in res["error"], res
+    _cleanup_rules()
+
+
+def test_create_rule_rejects_json_target_and_unknown_keys():
+    res = rule_tools.create_rule(
+        name="zz_test_json_ind",
+        rule_type="json",
+        target="indicator_names",
+        config_json='{"entity_type":"stock","codes":["600519"]}',
+    )
+    assert "error" in res and "entity_ids" in res["error"], res
+    res = rule_tools.create_rule(
+        name="zz_test_json_typo",
+        rule_type="json",
+        config_json='{"entity_type":"stock","name_regex":"x","tpyo":1}',
+    )
+    assert "error" in res and "unsupported" in res["error"], res
+    _cleanup_rules()
+
+
+def test_run_rule_stops_cursor_before_failed_row(monkeypatch):
+    """A failed row must not be skipped: the cursor stays before it so the
+    next run retries it."""
+    _make_scraw_table()
+    _cleanup_rules()
+    calls = {"n": 0}
+
+    def flaky(text, schema, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:  # second row fails
+            return {"error": "timeout"}
+        return {"records": [{"code": text[-6:]}], "count": 1}
+
+    monkeypatch.setattr(process_tools, "extract_text", flaky)
+    res = rule_tools.create_rule(
+        name="zz_test_fail_cursor",
+        rule_type="llm",
+        target="rows",
+        config_json='{"source_table":"scraw_zz_test","text_column":"body","schema_json":{}}',
+    )
+    assert not res.get("error"), res
+    out = rule_tools.run_rule(name="zz_test_fail_cursor", batch=10)
+    assert out["processed"] == 1 and out["failed"] == 1, out
+    assert out["next_rowid"] < out["failed_rowid"], out
+    assert out["up_to_date"] is False, out
+
+    sess = get_database().get_session()
+    rule = sess.query(Rule).filter(Rule.name == "zz_test_fail_cursor").first()
+    assert rule.config_json["last_rowid"] < out["failed_rowid"], rule.config_json
     _cleanup_rules()
 
 
