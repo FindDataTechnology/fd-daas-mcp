@@ -130,6 +130,12 @@ def test_expired_claim_from_a_dead_replica_is_taken_over():
     sid = "zz-test-expired-claim"
     _cleanup(sid)
     try:
+        # A registry build elsewhere in the session evicts bare group modules
+        # from sys.modules; reimport with cron-mcp first so agent_runner's
+        # ``from database import get_session`` resolves cron's, not workflow's.
+        sys.path.insert(0, str(_CRON_MCP))
+        sys.modules.pop("database", None)
+        sys.modules.pop("agent_runner", None)
         import agent_runner
 
         sess = cron_database.get_session()

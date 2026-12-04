@@ -45,8 +45,33 @@ def _resolve_effective_score(
     return source_default_score
 
 
+def _load_gateway_sync():
+    """Lazily load the sync gateway bridge (``call_data_mcp_sync``).
+
+    The bridge lives in ``gateway-mcp/gateway_tools.py``; at tool-call time
+    that directory is not on ``sys.path`` (the registry evicts per-group
+    source modules after harvest), so we insert it temporarily. Returns
+    the callable, or ``None`` if it cannot be imported (gateway
+    unavailable → callers fall back to local resolution).
+    """
+    try:
+        import sys
+        from pathlib import Path
+
+        gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway-mcp")
+        if gateway_dir not in sys.path:
+            sys.path.insert(0, gateway_dir)
+        from gateway_tools import call_data_mcp_sync  # type: ignore
+
+        return call_data_mcp_sync
+    except Exception:
+        return None
+
+
 class RegistryService:
     """Query orchestration for DAAS function metadata."""
+
+    _load_gateway_sync = staticmethod(_load_gateway_sync)
 
     def __init__(self, session: Session):
         self._session = session
@@ -1856,26 +1881,7 @@ class EntityCollectionService:
 
     @staticmethod
     def _load_gateway_sync():
-        """Lazily load the sync gateway bridge (``call_data_mcp_sync``).
-
-        The bridge lives in ``gateway-mcp/gateway_tools.py``; at tool-call time
-        that directory is not on ``sys.path`` (the registry evicts per-group
-        source modules after harvest), so we insert it temporarily. Returns
-        the callable, or ``None`` if it cannot be imported (gateway
-        unavailable → callers fall back to local resolution).
-        """
-        try:
-            import sys
-            from pathlib import Path
-
-            gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway-mcp")
-            if gateway_dir not in sys.path:
-                sys.path.insert(0, gateway_dir)
-            from gateway_tools import call_data_mcp_sync  # type: ignore
-
-            return call_data_mcp_sync
-        except Exception:
-            return None
+        return _load_gateway_sync()
 
     def _ordered_items(self, collection_id: int) -> list:
         return (

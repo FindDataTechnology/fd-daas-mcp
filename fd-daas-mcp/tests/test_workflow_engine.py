@@ -14,9 +14,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 _FD_HOME = Path(__file__).resolve().parents[1]
 _WF_MCP = _FD_HOME / "workflow-mcp"
-if str(_WF_MCP) not in sys.path:
+_inserted_path = str(_WF_MCP) not in sys.path
+if _inserted_path:
     sys.path.insert(0, str(_WF_MCP))
 
 # cron-mcp also ships a bare ``database`` module and workflow-mcp a
@@ -42,6 +45,20 @@ for _name, _previous in _saved_modules.items():
         sys.modules.pop(_name, None)
     else:
         sys.modules[_name] = _previous
+if _inserted_path:
+    sys.path.remove(str(_WF_MCP))
+
+
+@pytest.fixture(autouse=True)
+def _restore_db_url():
+    """_fresh_db() mutates the process-global DB URL; restore it per test so
+    later modules (e.g. cron subprocess workers) don't inherit a temp path."""
+    prev = os.environ.get("DAAS_DATABASE_URL")
+    yield
+    if prev is None:
+        os.environ.pop("DAAS_DATABASE_URL", None)
+    else:
+        os.environ["DAAS_DATABASE_URL"] = prev
 
 
 def _fresh_db() -> str:

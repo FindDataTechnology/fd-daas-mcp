@@ -162,7 +162,9 @@ class TestFilter:
             limit=2,
         )
         assert "error" not in r, r
-        assert [x["id"] for x in _query(child)["rows"]] == [5, 4]
+        # query() defaults to stable pk order; ask for the filter's sort here.
+        rows = _query(child, sort=[{"column": "id", "dir": "desc"}])["rows"]
+        assert [x["id"] for x in rows] == [5, 4]
 
     def test_refresh_replays_and_updates_rows(self):
         src = _key("fsrc")

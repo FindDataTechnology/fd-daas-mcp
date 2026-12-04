@@ -320,7 +320,8 @@ def test_generate_report_research_not_found(research_dir):
 
 
 def test_delete_removes_row_and_report_file(research_dir):
-    research_tools.create(name="del1")
+    slug = _seed_dashboard("dash_del")
+    research_tools.create(name="del1", dashboard_slug=slug)
     research_tools.generate_report(name="del1")
     sess = _sess()
     fpath = sess.query(Research).filter_by(name="del1").first().report_path

@@ -158,6 +158,9 @@ def test_serve_indicator_route_returns_result(series_db, monkeypatch):
     import urllib.request
 
     monkeypatch.setenv("DAAS_CATALOG_TOKEN", "t0k")
+    # .env (loaded by server.py at collection) may set HTTP_PROXY; bypass it so
+    # the localhost request never routes through a proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     server = catalog_export._make_server(series_db, "127.0.0.1", 0)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -167,13 +170,13 @@ def test_serve_indicator_route_returns_result(series_db, monkeypatch):
             f"http://127.0.0.1:{port}/indicators/600519_ma5?limit=2",
             headers={"Authorization": "Bearer t0k"},
         )
-        with urllib.request.urlopen(req, timeout=5) as res:
+        with opener.open(req, timeout=5) as res:
             body = __import__("json").load(res)
         assert body["result"]["count"] == 2
         assert body["result"]["points"][0]["date"] == "2020-01-02"
 
         with pytest.raises(urllib.error.HTTPError) as unauth:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/indicators/600519_ma5", timeout=5)
+            opener.open(f"http://127.0.0.1:{port}/indicators/600519_ma5", timeout=5)
         assert unauth.value.code == 401
     finally:
         server.shutdown()

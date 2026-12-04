@@ -1,0 +1,33 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fd-daas-mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          # fd-open-data-mcp is a machine-local path dep (see pyproject
+          # [tool.uv.sources]); tests never import it, so install --no-deps.
+          pip install fastmcp click pandas sqlalchemy python-dotenv httpx apscheduler pytest lxml cssselect pyyaml jsonschema requests
+          pip install -e models --no-deps
+          pip install -e . --no-deps
+      - name: Collection check
+        run: python -m pytest tests --collect-only -q
+      - name: Run tests
+        run: python -m pytest tests -q

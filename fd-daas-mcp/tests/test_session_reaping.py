@@ -66,7 +66,10 @@ def test_http_app_receives_timeout_or_legacy_patch_fires(monkeypatch):
     if "session_idle_timeout" in params:
         captured: dict = {}
 
-        def fake_http_app(**kwargs):
+        # 假 http_app 必须保留 session_idle_timeout 形参：_build_http_app 会
+        # 重新 inspect 它来判定世代，用 **kwargs 会把 >=4 分支误判成 legacy。
+        def fake_http_app(session_idle_timeout=None, **kwargs):
+            captured["session_idle_timeout"] = session_idle_timeout
             captured.update(kwargs)
             return object()
 
