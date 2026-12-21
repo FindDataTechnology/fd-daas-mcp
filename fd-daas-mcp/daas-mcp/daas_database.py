@@ -80,6 +80,17 @@ def _resolve_url(url: str) -> str:
     return url
 
 
+def _normalize_engine_url(url: str) -> str:
+    """把裸 ``postgresql://`` 归一到 psycopg3 方言 ``postgresql+psycopg://``。
+
+    SQLAlchemy 对裸 ``postgresql://`` 默认找 psycopg2；本仓 PG 驱动是 psycopg3
+    （``[sync]`` extra），不显式指定方言会报缺 dbapi。SQLite URL 原样返回。
+    """
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://"):]
+    return url
+
+
 def resolve_db_url(db_url: str | None = None) -> str:
     """Resolve the DB URL without constructing the engine or creating the
     schema - safe for read-only inspection (``doctor``).
@@ -101,7 +112,7 @@ class Database:
     def __init__(self, db_url: str | None = None):
         if db_url is None:
             db_url = self._default_url()
-        db_url = _resolve_url(db_url)
+        db_url = _normalize_engine_url(_resolve_url(db_url))
         self._resolved_url = db_url
         self._engine = create_engine(db_url, echo=False)
         # SQLite ignores ON DELETE CASCADE unless PRAGMA foreign_keys=ON.
@@ -358,6 +369,12 @@ class Database:
 
     @staticmethod
     def _default_url() -> str:
+        # 共享 PG 优先：FD_DAAS_MCP_PG_URI 非空 → 走共享 PG（role=fd_daas_mcp /
+        # db=fd_daas_mcp / schema=public）。未设置时回退 SQLite（DAAS_DATABASE_URL /
+        # DAAS_REGISTRY_DB / 默认文件），与历史行为逐字节一致。
+        pg_url = os.environ.get("FD_DAAS_MCP_PG_URI")
+        if pg_url:
+            return pg_url
         url = os.environ.get("DAAS_DATABASE_URL")
         if url:
             return url
