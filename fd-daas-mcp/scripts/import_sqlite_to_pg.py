@@ -31,7 +31,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "daas-mcp"))
 sys.path.insert(0, os.path.join(ROOT, "models"))
 
-from sqlalchemy import create_engine, delete, func, inspect, select, text  # noqa: E402
+from sqlalchemy import BigInteger, Integer, create_engine, delete, func, inspect, select, text  # noqa: E402
 
 from daas_database import _normalize_engine_url  # noqa: E402
 from models import Base  # noqa: E402
@@ -65,9 +65,12 @@ def _reset_serial(pe_conn, table) -> None:
 
     显式按 SQLite 的 id 写入后，PG 序列不会自动推进；不重置会导致后续
     应用自增插入时主键撞号。序列名约定 ``<table>_<pk>_seq``。
+    仅对整数自增主键处理；String/UUID 主键（应用层生成）没有 PG 序列，跳过。
     """
     for col in table.columns:
         if not col.primary_key or not getattr(col, "autoincrement", True):
+            continue
+        if not isinstance(col.type, (Integer, BigInteger)):
             continue
         seq = f"{table.name}_{col.name}_seq"
         maxv = pe_conn.execute(
@@ -109,9 +112,15 @@ def main() -> int:
             continue
         cols = [c.name for c in table.columns]
         col_expr = [table.c[c] for c in cols]
+        # 稳定排序键：主键列；两侧按同一键序抽样，避免 rowid 顺序与 PG 物理顺序不一致造成假阳性。
+        pk = [c.name for c in table.primary_key.columns] or cols[:1]
+        order_expr = [table.c[c] for c in pk]
 
         with se.connect() as sc, pe.connect() as pc:
-            srows = [dict(zip(cols, r)) for r in sc.execute(select(*col_expr))]
+            srows = [
+                dict(zip(cols, r))
+                for r in sc.execute(select(*col_expr).order_by(*order_expr))
+            ]
             n_sql = len(srows)
 
             # 幂等：先清空目标表，再批量写入
@@ -126,7 +135,7 @@ def main() -> int:
             n_pg = pc.execute(select(func.count()).select_from(table)).scalar()
             pg_rows = [
                 dict(zip(cols, r))
-                for r in pc.execute(select(*col_expr).limit(SAMPLE))
+                for r in pc.execute(select(*col_expr).order_by(*order_expr).limit(SAMPLE))
             ]
             sdig = _digest(srows[:SAMPLE], cols)
             pdig = _digest(pg_rows, cols)
