@@ -23,6 +23,7 @@ RUN pip install --no-cache-dir --prefer-binary --prefix=/install \
     "click>=8.0" \
     "pandas>=1.0" \
     "sqlalchemy>=2.0" \
+    "psycopg[binary]>=3.1" \
     "python-dotenv>=1.0" \
     "apscheduler>=3.11.2" \
     "fd-open-data-mcp" \

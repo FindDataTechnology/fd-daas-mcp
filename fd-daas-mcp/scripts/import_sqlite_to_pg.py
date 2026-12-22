@@ -82,6 +82,27 @@ def _reset_serial(pe_conn, table) -> None:
             pe_conn.execute(text(f"SELECT setval('{seq}', {int(maxv)}, true)"))
 
 
+def _drop_orphan_fk(sc, table, rows: list[dict]) -> list[dict]:
+    """把悬空外键置 NULL（仅可空列），对齐 PG 的 FK 约束。
+
+    生产 SQLite 未强制外键，存在父行已删的引用（如 sources.category_id 指向
+    空 categories）。PG 侧 `create_all` 建了 FK，直接插入会被拒。这里按父表
+    实际存在的键过滤；解析不了的可空外键置 NULL（与 FK 自身 ondelete=SET NULL
+    语义一致）。非空 FK 若悬空仍会让 PG 拒绝，不在本脚本兜底。
+    """
+    for fk in table.foreign_keys:
+        parent_col = fk.column
+        child_col = fk.parent
+        if not child_col.nullable:
+            continue
+        parent_keys = {r[0] for r in sc.execute(select(parent_col))}
+        for row in rows:
+            v = row[child_col.name]
+            if v is not None and v not in parent_keys:
+                row[child_col.name] = None
+    return rows
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sqlite", required=True, help="源 SQLite 文件路径")
@@ -121,6 +142,7 @@ def main() -> int:
                 dict(zip(cols, r))
                 for r in sc.execute(select(*col_expr).order_by(*order_expr))
             ]
+            srows = _drop_orphan_fk(sc, table, srows)
             n_sql = len(srows)
 
             # 幂等：先清空目标表，再批量写入
