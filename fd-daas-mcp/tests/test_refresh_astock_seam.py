@@ -218,3 +218,55 @@ def test_seam_hit_makes_the_run_exit_nonzero():
         "接缝命中没接进退出码，CronJob 会对着一份没写进去的数据报绿"
     # 守卫必须真的被调用（写好了不调用 = 死守卫，读文件的人会以为有保护）
     assert "seam = _check_seam(con, code, dmax, bars)" in src
+
+
+# ------------------------------------------------- 非个股表不得走个股刷新路由
+
+def _classify_db(codes_sources):
+    """建一张最小 scraw_configs（含 columns_json）并返回 (con, path)。"""
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE scraw_configs (id INTEGER PRIMARY KEY, name TEXT, columns_json TEXT)")
+    for code, source, adjust in codes_sources:
+        con.execute("INSERT INTO scraw_configs (name, columns_json) VALUES (?, ?)",
+                    (f"astock_{code}", '{"source": "%s", "adjust": "%s"}' % (source, adjust)))
+    con.commit()
+    return con, path
+
+
+def test_index_zh_a_daily_table_is_excluded():
+    """source=index_zh_a_daily（非 index_zh_a_hist）的指数表 —— 2026-12-25 实测 000688
+    被当股票抓回 17.11 vs 存 1346.25 被接缝守卫拦下（整轮 exit 1）。用不在
+    INDEX_CODES 里的 000852 验证来源族判据本身，000688 另有 belt-and-suspenders 兜底。"""
+    con, path = _classify_db([("000852", "index_zh_a_daily", "none")])
+    try:
+        is_stock, adjust, note = refresh._classify(con, "000852")
+    finally:
+        con.close(); os.unlink(path)
+    assert is_stock is False and adjust is None
+    assert "index_zh_a_daily" in note and "excluded" in note
+
+
+def test_fund_etf_table_is_excluded():
+    """512480 半导体ETF：source=fund_etf_hist_sina，三条股票路由全失败 —— 排除。"""
+    con, path = _classify_db([("512480", "fund_etf_hist_sina", "none")])
+    try:
+        is_stock, adjust, note = refresh._classify(con, "512480")
+    finally:
+        con.close(); os.unlink(path)
+    assert is_stock is False and adjust is None
+    assert "fund_etf_hist_sina" in note
+
+
+def test_stock_qfq_table_is_still_stock():
+    con, path = _classify_db([("600519", "stock_zh_a_hist", "qfq")])
+    try:
+        is_stock, adjust, note = refresh._classify(con, "600519")
+    finally:
+        con.close(); os.unlink(path)
+    assert (is_stock, adjust) == (True, "qfq"), note
+
+
+def test_000688_is_a_belt_and_suspenders_index_code():
+    assert "000688" in refresh.INDEX_CODES

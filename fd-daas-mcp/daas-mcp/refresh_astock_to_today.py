@@ -23,9 +23,10 @@ Design constraints honored:
   * receive the DB path from ``--db`` (default: local authoritative library);
   * no credentials hardcoded; clear per-table failure messages.
 
-Only ``--apply`` opens a writable connection. Index tables (created by
-seed_astock_index.py, caliber source ``index_zh_a_hist``) are excluded so a
-refresh never sends an index code down the stock routes.
+Only ``--apply`` opens a writable connection. Non-stock tables are excluded so a
+refresh never sends them down the stock routes: index tables (caliber source
+``index_*``, e.g. ``index_zh_a_hist`` / ``index_zh_a_daily``) and ETF tables
+(caliber source ``fund_*`` / ``etf_*``, e.g. ``fund_etf_hist_sina``).
 
 Reproducible run (fd-paper-trading venv, cwd-agnostic):
 
@@ -68,7 +69,13 @@ import seed_astock_price as sp  # noqa: E402  (reuse fetch_bars / _table_name / 
 
 DEFAULT_DB = "/Users/chengsishi/code/DAAS/daas.db"
 DEFAULT_ADJUST = "qfq"   # used only when a table has NO caliber record (warn)
-INDEX_CODES = {"000300", "000905"}   # belt-and-suspenders: never refresh index codes
+INDEX_CODES = {"000300", "000905", "000688"}   # belt-and-suspenders: never refresh index codes
+# 非个股数据源前缀：index_*（指数）、fund_* / etf_*（场内基金）。这些表在
+# scraw_<code>_daily 里与个股同形，但不是个股行情，不能走个股刷新路由：
+# 000688（科创50，source=index_zh_a_daily）曾被当股票抓回 17.11 vs 存 1346.25，
+# 512480（ETF，source=fund_etf_hist_sina）三条股票路由全失败 —— 两张表都会
+# 让整轮 exit 1。仅按 code/单条 source 名判会漏，这里按来源族统一排除。
+NON_STOCK_SOURCE_PREFIXES = ("index_", "fund_", "etf_")
 
 
 def _db_path(db_arg: str) -> str:
@@ -125,6 +132,8 @@ def _classify(con: sqlite3.Connection, code: str) -> tuple[bool, str | None, str
     adjust, source = _caliber_info(con, code)
     if source == "index_zh_a_hist":
         return False, None, "index table (source=index_zh_a_hist) -- excluded"
+    if source and source.lower().startswith(NON_STOCK_SOURCE_PREFIXES):
+        return False, None, f"non-stock table (source={source}) -- excluded"
     if adjust is None:
         return True, DEFAULT_ADJUST, f"no caliber record; defaulting to {DEFAULT_ADJUST}"
     return True, adjust, f"caliber={adjust}"
