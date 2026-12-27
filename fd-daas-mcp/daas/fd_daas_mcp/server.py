@@ -18,6 +18,7 @@ from fastmcp import FastMCP
 from starlette.middleware import Middleware
 
 from daas.fd_daas_mcp import registry
+from daas.fd_daas_mcp.solution_ops import OPS_PATH, ops_endpoint
 from daas.fd_daas_mcp.annotations import annotations_for
 
 REPO = Path(__file__).resolve().parents[3]  # repo root
@@ -75,6 +76,10 @@ class BearerAuthMiddleware:
     def __call__(self, scope, receive, send):
         token = os.environ.get("MCP_BEARER_TOKEN", "").strip()
         if scope["type"] != "http" or not token:
+            return self.asgi_app(scope, receive, send)
+        # Anonymous FACET solution-ops read model (same public contract as
+        # /api/solutions/:id/ops; aggregate counts only, never credentials).
+        if scope.get("path") in (OPS_PATH, OPS_PATH + "/") and scope.get("method") in ("GET", "HEAD"):
             return self.asgi_app(scope, receive, send)
 
         headers = dict(scope.get("headers") or [])
@@ -254,7 +259,17 @@ def _build_http_app(middleware, timeout: float):
         kwargs = {}
     if middleware:
         kwargs["middleware"] = middleware
-    return app.http_app(**kwargs)
+    http_app = app.http_app(**kwargs)
+    # The anonymous solution-ops route is a plain Starlette GET mounted beside
+    # the MCP endpoint (FastMCP's http_app has no public add_route API across
+    # 3.x/4.x, and the router is a Starlette router in both).
+    try:
+        from starlette.routing import Route
+
+        http_app.router.routes.insert(0, Route(OPS_PATH, endpoint=ops_endpoint, methods=["GET"]))
+    except Exception as exc:  # noqa: BLE001 - MCP serving must not fail to start
+        logger.warning("failed to mount %s: %s", OPS_PATH, exc)
+    return http_app
 
 
 def _patch_legacy_session_timeout(timeout: float) -> None:
