@@ -152,7 +152,7 @@ def _load_stats(conn) -> dict:
           (SELECT count(*) FROM schedules WHERE enabled = 1 AND next_run_at < now())::int AS schedules_overdue,
           (SELECT max(last_run_at) FROM schedules) AS last_schedule_run_at,
           (SELECT count(*) FROM gateway_upstreams)::int AS upstreams,
-          (SELECT count(*) FROM gateway_upstreams WHERE enabled = 1)::int AS upstreams_enabled,
+          (SELECT count(*) FROM gateway_upstreams WHERE enabled)::int AS upstreams_enabled,
           (SELECT count(*) FROM information_schema.tables
              WHERE table_schema = 'public' AND table_name LIKE 'scraw\\_%')::int AS scraw_tables
         """
