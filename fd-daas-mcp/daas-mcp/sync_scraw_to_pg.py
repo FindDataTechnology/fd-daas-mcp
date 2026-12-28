@@ -199,10 +199,13 @@ def main() -> int:
             run_id = cur.fetchone()[0]
         pg.commit()
 
+        # SQLite LIKE has no default backslash escape, so the old
+        # ``LIKE 'scraw\_%\_daily'`` pattern matched nothing.  GLOB is
+        # SQLite-native and matches the scraw table naming exactly.
         lite_tables = sorted(
             r[0] for r in lite.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name LIKE 'scraw\\_%\\_daily'"
+                "AND name GLOB 'scraw_*_daily'"
             ).fetchall()
             if TABLE_RE.match(r[0])
         )
